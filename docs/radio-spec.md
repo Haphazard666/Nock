@@ -1,4 +1,6 @@
-# Nock Radio: spec v1.6
+# Nock Radio: spec v1.7
+
+Changed in v1.7 (after T4c): criterion 7 baseline pinned (Radio tab opened and list loaded, nothing played).
 
 Changed in v1.6 (after T4b): restores criterion 14 (lost by mistake in v1.5), one automatic restart after a failed network recovery.
 
@@ -81,7 +83,7 @@ Out of scope for v1: song titles from the stream (ICY metadata), recently played
 4. A dead stream shows an error line and does not freeze or crash Nock.
 5. Starring a station adds it to Favorites, and it is still there after restarting Nock.
 6. With radio stopped: Nock's CPU is 0%, no player object exists, and no thread created by Nock code is alive. Threads and memory that Media Foundation keeps after a first play are accepted (T1: about 26 threads).
-7. The radio's own cost while playing, measured inside Nock with `eq_animation=0`: under 2% of one core, and under 20 MB extra **private bytes** versus Nock before the first play. (Nock's existing equaliser animation runs for any media, Spotify included; its cost is not the radio's.)
+7. The radio's own cost while playing, measured inside Nock with `eq_animation=0`: under 2% of one core, and under 20 MB extra **private bytes** versus a baseline taken after the Radio tab has been opened and its list loaded, with nothing played yet. (The first panel draw and the station list are the tab's cost, not the player's.) (Nock's existing equaliser animation runs for any media, Spotify included; its cost is not the radio's.)
 8. Hostile search input (`'; Remove-Item x; '`, `$(calc)`) runs nothing.
 9. `cargo build --release`, `cargo test`, `cargo clippy` pass. The preview test renders the Radio tab. (`cargo clippy` fails on upstream main at `src/games.rs:554`, `6.28` as approx_constant. The Engineer may fix that one line with `std::f32::consts::TAU` or similar, in its own commit.)
 10. `radio=0` hides the tab.
