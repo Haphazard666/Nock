@@ -13,7 +13,7 @@ Yuval carries prompts from PM to Engineer and reports back.
 
 | Path | Writer |
 |---|---|
-| `CLAUDE.md`, `docs/radio-spec.md`, `docs/radio-tasks.md` | PM only |
+| `CLAUDE.md`, `docs/radio-spec.md`, `docs/radio-tasks.md`, `docs/radio-status.md` | PM only |
 | `docs/results/*` | Engineer |
 | Everything else (`src/`, `Cargo.toml`, tests, installer) | Engineer |
 
