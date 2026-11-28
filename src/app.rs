@@ -28,6 +28,36 @@ pub const COL_IDLE_W: f32 = 176.0;
 pub const COL_MEDIA_W: f32 = 296.0;
 pub const COL_TIMER_W: f32 = 132.0;
 pub const MARGIN: f32 = 24.0; // room for spring overshoot
+/// Width of the play/pause button at the collapsed pill's right end, over the
+/// equaliser bars (logical px, so it scales with DPI). The pill is 30 or 34 tall.
+pub const PILL_BTN_W: f32 = 38.0;
+/// Spare room the window gets on each side while the hover squash plays (logical px).
+const SQUASH_PAD: f32 = 6.0;
+
+/// The play/pause button on the collapsed pill, in pill coordinates: the right end,
+/// where the equaliser bars sit, at least 24 x 24.
+pub fn pill_button_rect(w: f32, ch: f32) -> Rect {
+    Rect::new(w - PILL_BTN_W, 0.0, PILL_BTN_W, ch.max(24.0))
+}
+
+/// Is a point in window coordinates (logical px) on the pill's play/pause button?
+/// While the hover squash plays (`jiggle` > 0) the window is `pad` wider on each side
+/// and the pill is scaled about its top centre, so the point is mapped back first.
+pub fn on_pill_button(w: f32, ch: f32, jiggle: f32, pad: f32, x: f32, y: f32) -> bool {
+    let (mut px, mut py) = (x, y);
+    if jiggle > 0.0 {
+        let (sx, sy) = crate::ui::squash(jiggle);
+        px = w / 2.0 + (x - pad - w / 2.0) / sx;
+        py = y / sy;
+    }
+    pill_button_rect(w, ch).contains(px, py)
+}
+
+/// Should a mouse move over the collapsed pill arm the hover-expand timer? Never on
+/// the play/pause button, or the panel would open before it could be clicked.
+pub fn arms_hover_expand(hover_expand: bool, on_button: bool) -> bool {
+    hover_expand && !on_button
+}
 pub const MAX_TODO: usize = 5;
 /// Files the Shelf tab holds.
 pub const SHELF_MAX: usize = 12;
@@ -525,6 +555,8 @@ pub struct App {
     /// click squish and hover jiggle, both decaying 1 -> 0
     pub squish: f32,
     pub jiggle: f32,
+    /// the cursor is on the collapsed pill's play/pause button (its right end)
+    pub pill_btn_hot: bool,
     pub fx_phase: f32,
     beat_start: Option<Instant>,
     confetti_start: Option<Instant>,
@@ -693,6 +725,7 @@ impl App {
             level: 0.0,
             squish: 0.0,
             jiggle: 0.0,
+            pill_btn_hot: false,
             fx_phase: 0.0,
             beat_start: None,
             confetti_start: None,
@@ -1129,7 +1162,7 @@ impl App {
         // The hover squash grows the pill a few points past its resting size, so the
         // window gets a little spare room (sides and bottom) while it plays.
         let squash = !self.expanded && self.jiggle > 0.0;
-        let pad = if squash { (6.0 * self.scale).round() as i32 } else { 0 };
+        let pad = if squash { (SQUASH_PAD * self.scale).round() as i32 } else { 0 };
         let padb = if squash { (3.0 * self.scale).round() as i32 } else { 0 };
         let pw = (w * self.scale).round() as i32 + 2 * pad;
         let ph = (h * self.scale).round() as i32 + padb;
@@ -1288,7 +1321,7 @@ impl App {
             }
             T_HOVER => {
                 self.kill_timer(T_HOVER);
-                if !self.expanded && self.cursor_inside() {
+                if !self.expanded && !self.pill_btn_hot && self.cursor_inside() {
                     self.set_expanded(true);
                 }
             }
@@ -1657,6 +1690,22 @@ impl App {
 
     // --------------------------------------------------------------- input --
 
+    /// The collapsed pill is showing a track (so its right end is the play/pause button).
+    /// Same order as `ui::draw_collapsed`: an alert or the call pill hides the track.
+    fn pill_shows_track(&self) -> bool {
+        !self.expanded
+            && !self.alerting()
+            && !(self.call_since.is_some() && !self.timer_running())
+            && self.mstate.has_track()
+    }
+
+    /// Is the cursor (window coordinates, logical px) on the pill's play/pause button?
+    fn cursor_on_pill_button(&self, x: f32, y: f32) -> bool {
+        let w = self.sw.x.clamp(60.0, EXP_W + MARGIN);
+        let pad = (SQUASH_PAD * self.scale).round() / self.scale;
+        self.pill_shows_track() && on_pill_button(w, self.col_h(), self.jiggle, pad, x, y)
+    }
+
     fn hit_at(&self, x: f32, y: f32) -> Option<Act> {
         self.hits.iter().rev().find_map(|h| {
             let r = match h.act {
@@ -1696,8 +1745,16 @@ impl App {
             }
         }
         if !self.expanded {
-            if self.cfg.hover_expand {
+            let on_btn = self.cursor_on_pill_button(x, y);
+            if arms_hover_expand(self.cfg.hover_expand, on_btn) {
                 self.set_timer(T_HOVER, 120);
+            } else if on_btn {
+                self.kill_timer(T_HOVER);
+            }
+            if on_btn != self.pill_btn_hot {
+                // the bars swap for a play/pause glyph: redraw on the change only
+                self.pill_btn_hot = on_btn;
+                self.render();
             }
             return;
         }
@@ -1728,6 +1785,12 @@ impl App {
     pub fn on_mouse_leave(&mut self) {
         self.tracking = false;
         self.kill_timer(T_HOVER);
+        if self.pill_btn_hot {
+            self.pill_btn_hot = false;
+            if !self.expanded {
+                self.render();
+            }
+        }
         if self.hot.is_some() {
             self.hot = None;
             if self.expanded && self.anim_ms != 16 {
@@ -1767,7 +1830,15 @@ impl App {
                 _ => {}
             }
         }
+        if !self.expanded && self.cursor_on_pill_button(x, y) {
+            // play/pause the session the pill shows, without opening the panel
+            self.kill_timer(T_HOVER);
+            let _ = self.media.tx.send(Cmd::PlayPause);
+            self.render();
+            return;
+        }
         if !self.expanded {
+            self.pill_btn_hot = false;
             self.squish = 1.0;
             self.retarget();
             self.set_expanded(true);
@@ -3835,6 +3906,48 @@ mod radio_tests {
     }
 
     #[test]
+    fn pill_button_is_the_right_end_and_big_enough() {
+        for ch in [COL_H, crate::bar::BAR_H] {
+            let r = pill_button_rect(COL_MEDIA_W, ch);
+            assert!(r.w >= 24.0 && r.h >= 24.0, "hit target at least 24 x 24 at 100%");
+            assert_eq!(r.x + r.w, COL_MEDIA_W, "flush with the right end");
+            // the equaliser bars (x = w - 30 .. w - 10.5) sit inside it
+            assert!(r.contains(COL_MEDIA_W - 30.0, ch / 2.0) && r.contains(COL_MEDIA_W - 10.5, ch / 2.0));
+            // the title text ends at w - 42: not part of the button
+            assert!(!r.contains(COL_MEDIA_W - 42.0, ch / 2.0));
+        }
+    }
+
+    #[test]
+    fn pill_button_hit_testing() {
+        let (w, ch) = (COL_MEDIA_W, COL_H);
+        // resting pill: the right end hits, the middle, the art and outside do not
+        assert!(on_pill_button(w, ch, 0.0, 0.0, w - 20.0, ch / 2.0));
+        assert!(on_pill_button(w, ch, 0.0, 0.0, w - 1.0, 1.0));
+        assert!(!on_pill_button(w, ch, 0.0, 0.0, w / 2.0, ch / 2.0));
+        assert!(!on_pill_button(w, ch, 0.0, 0.0, 15.0, ch / 2.0));
+        assert!(!on_pill_button(w, ch, 0.0, 0.0, w + 1.0, ch / 2.0));
+        assert!(!on_pill_button(w, ch, 0.0, 0.0, w - 20.0, ch + 1.0));
+        // during the hover squash the window has 6 px spare on each side: the
+        // drawn button moved right with it, so the same window x maps back
+        let pad = 6.0;
+        for jig in [1.0, 0.8, 0.5, 0.2] {
+            let (sx, _) = crate::ui::squash(jig);
+            let drawn = |px: f32| pad + w / 2.0 + (px - w / 2.0) * sx;
+            assert!(on_pill_button(w, ch, jig, pad, drawn(w - 20.0), ch / 2.0), "jiggle {jig}");
+            assert!(!on_pill_button(w, ch, jig, pad, drawn(w - 45.0), ch / 2.0), "jiggle {jig}");
+        }
+    }
+
+    #[test]
+    fn hover_expand_skips_the_pill_button() {
+        assert!(arms_hover_expand(true, false), "hover_expand=1 off the button: opens");
+        assert!(!arms_hover_expand(true, true), "hover_expand=1 on the button: never opens");
+        assert!(!arms_hover_expand(false, false), "hover_expand=0: hover never opens");
+        assert!(!arms_hover_expand(false, true));
+    }
+
+    #[test]
     fn timer_ids_are_all_different() {
         let all = [
             ("anim", T_ANIM),
@@ -4584,6 +4697,19 @@ mod preview {
         let _ = a.gfx.end();
         let (bw, _bh, buf) = a.gfx.snapshot();
         save("pill_media", mw, mh, bw, &buf);
+        // the play/pause button: playing and hovered (pause glyph), paused (play glyph)
+        for (name, playing, hot) in [("pill_media_hover", true, true), ("pill_media_paused", false, false)] {
+            a.mstate.playing = playing;
+            a.pill_btn_hot = hot;
+            a.gfx.begin(mw, mh).unwrap();
+            let mut h5 = Vec::new();
+            crate::ui::draw(&a, COL_MEDIA_W, a.col_h(), &mut h5);
+            let _ = a.gfx.end();
+            let (bw, _bh, buf) = a.gfx.snapshot();
+            save(name, mw, mh, bw, &buf);
+        }
+        a.mstate.playing = true;
+        a.pill_btn_hot = false;
 
         // ---- buddies on a 380 x bar strip
         let g = crate::gfx::Gfx::new((384.0 * scale) as i32, (34.0 * scale) as i32, scale).expect("gfx");

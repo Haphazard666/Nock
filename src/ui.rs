@@ -179,9 +179,14 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
                 g.text("\u{266A}", ar, &f.small, T2.fade(ca), Align::Center);
             }
         }
-        // equaliser bars on the right
+        // equaliser bars on the right; that end is also the play/pause button: hovered
+        // it shows what a click does, and paused it always shows the play glyph
         let bx = w - 10.0 - 20.0;
-        draw_bars(a, bx, ch / 2.0, ca);
+        if a.pill_btn_hot || !m.playing {
+            draw_pill_button(a, w, ch, ca);
+        } else {
+            draw_bars(a, bx, ch / 2.0, ca);
+        }
         let mut right = bx - 8.0;
         if timer {
             let r = Rect::new(right - 50.0, 0.0, 50.0, ch);
@@ -341,6 +346,25 @@ fn draw_focus_line(a: &App, w: f32, ch: f32, ca: f32) {
         let c = if a.break_mode { Color(0.12, 0.72, 0.62, ca) } else { Color(DEFAULT_ACCENT.0, DEFAULT_ACCENT.1, DEFAULT_ACCENT.2, ca) };
         g.fill_rrect(Rect::new(x, y, (len * done).max(2.0), 2.0), 1.0, c);
     }
+}
+
+/// The collapsed pill's play/pause glyph, centred where the bars sit: two bars
+/// (pause) while playing, a triangle (play) while paused. The shape says it, not colour.
+fn draw_pill_button(a: &App, w: f32, ch: f32, ca: f32) {
+    let g = &a.gfx;
+    let r = crate::app::pill_button_rect(w, ch);
+    let (cx, cy) = (w - 10.0 - 20.0 + 9.75, ch / 2.0);
+    if a.pill_btn_hot {
+        g.fill_circle(cx, cy, 11.0, Color::white(0.14 * ca));
+    }
+    let col = Color(1.0, 1.0, 1.0, ca * if a.pill_btn_hot { 1.0 } else { 0.85 });
+    if a.mstate.playing {
+        g.fill_rrect(Rect::new(cx - 4.5, cy - 6.0, 3.2, 12.0), 1.2, col);
+        g.fill_rrect(Rect::new(cx + 1.3, cy - 6.0, 3.2, 12.0), 1.2, col);
+    } else {
+        g.fill_poly(&[(cx - 3.5, cy - 6.5), (cx - 3.5, cy + 6.5), (cx + 6.5, cy)], col);
+    }
+    debug_assert!(r.contains(cx, cy));
 }
 
 fn draw_bars(a: &App, x: f32, cy: f32, ca: f32) {
