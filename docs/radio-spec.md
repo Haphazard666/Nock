@@ -1,4 +1,6 @@
-# Nock Radio: spec v1.7
+# Nock Radio: spec v1.8
+
+Changed in v1.8: play/pause on the collapsed pill.
 
 Changed in v1.7 (after T4c): criterion 7 baseline pinned (Radio tab opened and list loaded, nothing played).
 
@@ -64,6 +66,15 @@ Out of scope for v1: song titles from the stream (ICY metadata), recently played
 - Buffering is not an error. Playback state flips between Buffering and Playing while audio keeps going. Show "Buffering..." in the strip, never an error.
 - Media session: T1 confirmed that the stream shows in Windows media sessions and in Nock's Media card with no AUMID setup.
 
+## Collapsed pill play/pause (v1.8)
+
+- While the collapsed pill shows a track (any media session, radio included, playing or paused), its right end, where the equaliser bars sit, is a play/pause button.
+- Hovering that spot swaps the bars for a pause glyph (when playing) or a play glyph (when paused). When paused, show the play glyph without hover too, so it's clear how to resume.
+- Clicking it toggles play/pause on the session the pill shows, through the existing media command path (`Cmd::PlayPause`). For Nock's own radio this pauses the player (it doesn't stop it). Clicking anywhere else on the pill keeps today's behaviour.
+- Hit target at least 24 x 24 px at 100% scale, scaled with DPI.
+- With `hover_expand=1`, hovering the button must not open the panel, or the button could never be clicked. Exclude the button area from hover-expand, and report how that was done.
+- Shapes carry the meaning (pause bars, play triangle), not colour. No new polling or always-on timers; redraw on hover change only.
+
 ## Storage
 
 - `%APPDATA%\Nock\stations.txt`, one favorite per line: `name|url_resolved|uuid|countrycode|codec|bitrate|hls`. The 7th field `hls` (0/1) is optional on load, so 6-field lines still load as hls=0. Same style as `apps.txt`. Tolerate bad lines.
@@ -91,3 +102,4 @@ Out of scope for v1: song titles from the stream (ICY metadata), recently played
 12. **Network drop.** (a) When Windows reports the PC has lost its network while radio plays, the strip shows "No network" (amber, with a shape) within about 5 s of that report. The player is kept alive. When the network returns and audio resumes on its own, the strip goes back to "Playing". If audio has not resumed 15 s after the network returns, restart the same station once automatically (strip: "Reconnecting..."). Only if that restart also fails, by the normal play rules (connect timeout, MediaFailed), show "Connection lost". Never more than one automatic restart per drop. Use a Windows network-change event (reuse one Nock already listens to if there is one), never polling. (b) **Station drop.** A stream that enters Buffering after it opened shows "Connection lost" 15 s later, or at once if the server hangs up (T4 proved this with a local relay). (c) Known v1 gap: a station that goes silent with the network fine and the player still reporting Playing is not detected.
 13. Pressing Stop never freezes the panel (no visible hitch).
 14. Nock's Media card shows no duration or progress for a live radio stream. Treat a duration over 24 h, or no duration, as live. Tracks with a real length still show their time.
+15. With radio or any other media playing, clicking the right end of the collapsed pill pauses it and clicking again resumes it, without the panel opening, with `hover_expand` set to 0 and to 1.
