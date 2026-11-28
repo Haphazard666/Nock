@@ -1211,9 +1211,13 @@ fn page_radio(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             no_net_glyph(g, tx + 5.5, gy, C_WARN, ca);
             g.text("No network", line, &f.tiny, C_WARN.fade(ca), Align::Left);
         }
-        RStatus::Connecting | RStatus::Buffering => {
+        RStatus::Connecting | RStatus::Reconnecting | RStatus::Buffering => {
             wait_glyph(g, tx, gy, T2, ca);
-            let t = if rad.status == RStatus::Connecting { "Connecting..." } else { "Buffering..." };
+            let t = match rad.status {
+                RStatus::Connecting => "Connecting...",
+                RStatus::Reconnecting => "Reconnecting...",
+                _ => "Buffering...",
+            };
             g.text(t, line, &f.tiny, T2.fade(ca), Align::Left);
         }
         RStatus::Paused => {

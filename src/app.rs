@@ -259,6 +259,9 @@ pub enum RStatus {
     Paused,
     /// Windows reports no network; the player is kept and waits for it to come back
     NoNetwork,
+    /// the audio did not come back after the network did: the same station is being
+    /// restarted once, automatically (a new player that has not opened yet)
+    Reconnecting,
     Error(String),
 }
 
@@ -293,6 +296,9 @@ pub struct RadioUi {
     pub net_down: bool,
     /// player position when the network came back (for the 15 s resume check)
     pub resume_from: i64,
+    /// the current player is the automatic restart after a network drop and has not
+    /// opened yet: if it fails, that is "Connection lost" (and no second restart)
+    pub restart: bool,
     /// the country the Top list is for (the Windows region), if any
     pub country: Option<String>,
 }
@@ -331,7 +337,7 @@ impl RadioUi {
 
     /// A station is playing, connecting, buffering or paused (a player exists for it).
     pub fn active(&self) -> bool {
-        matches!(self.status, RStatus::Connecting | RStatus::Buffering | RStatus::Playing | RStatus::Paused | RStatus::NoNetwork)
+        matches!(self.status, RStatus::Connecting | RStatus::Reconnecting | RStatus::Buffering | RStatus::Playing | RStatus::Paused | RStatus::NoNetwork)
     }
 
     /// The station in the list is the one playing (or connecting).
@@ -2160,8 +2166,8 @@ impl App {
             Act::RadioPlay(i) => {
                 if let Some(st) = self.rad.view().get(i).cloned() {
                     if self.rad.is_now(&st) {
-                        match (&self.rad.player, &self.rad.status) {
-                            (Some(p), RStatus::Paused) => p.resume(),
+                        match radio_toggle(self.rad.player.is_some(), &self.rad.status) {
+                            Toggle::Resume => self.radio_resume(),
                             _ => self.radio_stop(),
                         }
                     } else {
@@ -2174,10 +2180,10 @@ impl App {
                     self.radio_star(st);
                 }
             }
-            Act::RadioToggle => match (&self.rad.player, &self.rad.status) {
-                (Some(p), RStatus::Paused) => p.resume(),
-                (Some(_), _) => self.radio_stop(),
-                (None, _) => {
+            Act::RadioToggle => match radio_toggle(self.rad.player.is_some(), &self.rad.status) {
+                Toggle::Resume => self.radio_resume(),
+                Toggle::Stop => self.radio_stop(),
+                Toggle::Play => {
                     if let Some(st) = self.rad.now.clone() {
                         self.radio_play(st);
                     }
@@ -2279,13 +2285,40 @@ impl App {
         self.rad.now = Some(st);
     }
 
+    /// The automatic restart after a network drop (criterion 12a): the same station on
+    /// the normal play path (a new player, the 10 s connect timeout, the click count),
+    /// shown as "Reconnecting...". Only `on_radio_resume_check` calls it, once per drop.
+    fn radio_restart(&mut self) {
+        let Some(st) = self.rad.now.clone() else {
+            self.radio_drop_player();
+            self.rad.status = RStatus::Error(RADIO_LOST.into());
+            return;
+        };
+        crate::tuner::trace("automatic restart");
+        self.radio_play(st);
+        if self.rad.player.is_some() {
+            self.rad.status = RStatus::Reconnecting;
+            self.rad.restart = true;
+        } else {
+            self.rad.status = RStatus::Error(RADIO_LOST.into());
+        }
+    }
+
+    fn radio_resume(&mut self) {
+        if let Some(p) = &self.rad.player {
+            p.resume();
+        }
+    }
+
     /// Drop the player: silent at once, closed off the UI thread (`Player::drop`).
+    /// This also calls off an automatic restart in progress.
     fn radio_drop_player(&mut self) {
         self.kill_timer(T_RADIO);
         self.kill_timer(T_RSTALL);
         self.kill_timer(T_RNET);
         self.rad.player = None;
         self.rad.net_down = false;
+        self.rad.restart = false;
     }
 
     /// Stop: the player is dropped, so nothing of it is left running.
@@ -2294,13 +2327,15 @@ impl App {
         self.rad.status = RStatus::Idle;
     }
 
-    /// The station never opened within 10 s.
+    /// The station never opened within 10 s. For the automatic restart that means the
+    /// connection is lost.
     fn on_radio_timeout(&mut self) {
         self.kill_timer(T_RADIO);
         if self.rad.player.is_some() && !self.rad.opened {
             crate::tuner::trace("connect timeout");
+            let text = if self.rad.restart { RADIO_LOST } else { "Station not responding" };
             self.radio_drop_player();
-            self.rad.status = RStatus::Error("Station not responding".into());
+            self.rad.status = RStatus::Error(text.into());
             self.render_radio();
         }
     }
@@ -2325,7 +2360,7 @@ impl App {
         }
         let Some(ev) = crate::tuner::decode_event(lp) else { return };
         crate::tuner::trace(&format!("player {gen} {ev:?}"));
-        let step = radio_step(&self.rad.status, self.rad.opened, self.rad.net_down, ev);
+        let step = radio_step(&self.rad.status, self.rad.opened, self.rad.net_down, self.rad.restart, ev);
         self.radio_apply(step);
     }
 
@@ -2336,7 +2371,7 @@ impl App {
         let Some(p) = self.rad.player.as_ref().filter(|p| p.gen == gen) else { return };
         let (real, pos) = (p.state(), p.position());
         crate::tuner::trace(&format!("player {gen} network {} (player {real:?}, position {pos})", if up { "up" } else { "down" }));
-        let (step, down) = radio_net(&self.rad.status, self.rad.opened, self.rad.net_down, up, real);
+        let (step, down) = radio_net(&self.rad.status, self.rad.opened, self.rad.net_down, self.rad.restart, up, real);
         if step.resume == Tm::Start {
             self.rad.resume_from = pos;
         }
@@ -2344,26 +2379,33 @@ impl App {
         self.radio_apply(step);
     }
 
-    /// 15 s after the network came back: if the audio has not moved on, it is lost.
+    /// 15 s after the network came back: if the audio has not moved on, the same station
+    /// is restarted once ("Reconnecting..."); see `resume_check`.
     fn on_radio_resume_check(&mut self) {
         self.kill_timer(T_RNET);
         let Some(p) = self.rad.player.as_ref() else { return };
         let pos = p.position();
         crate::tuner::trace(&format!("resume check: position {} -> {pos}", self.rad.resume_from));
-        if matches!(self.rad.status, RStatus::Paused | RStatus::NoNetwork | RStatus::Error(_)) {
-            return;
+        match resume_check(&self.rad.status, self.rad.restart, self.rad.resume_from, pos) {
+            Resume::Fine => return,
+            Resume::Restart => self.radio_restart(),
+            Resume::Lost => {
+                crate::tuner::trace("resume timeout");
+                self.radio_drop_player();
+                self.rad.status = RStatus::Error(RADIO_LOST.into());
+            }
         }
-        if !resumed(self.rad.resume_from, pos) {
-            crate::tuner::trace("resume timeout");
-            self.radio_drop_player();
-            self.rad.status = RStatus::Error(RADIO_LOST.into());
-            self.render_radio();
-        }
+        crate::tuner::trace(&format!("strip {:?}", self.rad.status));
+        self.render_radio();
     }
 
     /// Carry out one step of the radio's rules: timers, dropping the player, the strip.
     fn radio_apply(&mut self, step: RStep) {
         self.rad.opened = step.opened;
+        if step.opened {
+            // the restart opened: from here on the normal rules apply
+            self.rad.restart = false;
+        }
         for (id, ms, tm) in [(T_RADIO, RADIO_CONNECT_MS, step.connect), (T_RSTALL, RADIO_STALL_MS, step.stall), (T_RNET, RADIO_RESUME_MS, step.resume)] {
             match tm {
                 Tm::Start => self.set_timer(id, ms),
@@ -3346,27 +3388,29 @@ struct RStep {
 /// - While Windows reports no network (`net_down`), the strip keeps saying "No network"
 ///   whatever the player claims (it can claim Playing while silent), and no stall timer
 ///   starts. A pause still shows, and a failure still drops the player.
-fn radio_step(status: &RStatus, opened: bool, net_down: bool, ev: crate::tuner::PlayEv) -> RStep {
+/// - `restart`: this player is the automatic restart and has not opened. If it fails or
+///   ends before it opens, the connection is lost (its own reason would mislead).
+fn radio_step(status: &RStatus, opened: bool, net_down: bool, restart: bool, ev: crate::tuner::PlayEv) -> RStep {
     use crate::tuner::{Fail, PlayEv, PlayState};
     let mut r = RStep { status: None, opened, connect: Tm::Keep, stall: Tm::Keep, resume: Tm::Keep, drop: false };
     match ev {
         PlayEv::Opened => {
             r.connect = Tm::Kill;
             r.opened = true;
-            if *status == RStatus::Connecting {
+            if matches!(status, RStatus::Connecting | RStatus::Reconnecting) {
                 r.status = Some(RStatus::Playing);
             }
         }
         PlayEv::Failed(f) => {
             r.drop = true;
             (r.connect, r.stall, r.resume) = (Tm::Kill, Tm::Kill, Tm::Kill);
-            let text = if opened && f != Fail::Format { RADIO_LOST } else { f.text() };
+            let text = if restart || (opened && f != Fail::Format) { RADIO_LOST } else { f.text() };
             r.status = Some(RStatus::Error(text.into()));
         }
         PlayEv::Ended => {
             r.drop = true;
             (r.connect, r.stall, r.resume) = (Tm::Kill, Tm::Kill, Tm::Kill);
-            r.status = Some(RStatus::Error(if opened { RADIO_LOST } else { Fail::Offline.text() }.into()));
+            r.status = Some(RStatus::Error(if opened || restart { RADIO_LOST } else { Fail::Offline.text() }.into()));
         }
         PlayEv::State(PlayState::Playing) => {
             r.connect = Tm::Kill;
@@ -3405,12 +3449,14 @@ fn radio_step(status: &RStatus, opened: bool, net_down: bool, ev: crate::tuner::
 ///   opened stream gets the 15 s resume check; one that never opened gets its 10 s
 ///   connect timeout again.
 /// - Repeats (Windows sends several events per change) change nothing.
-fn radio_net(status: &RStatus, opened: bool, net_down: bool, up: bool, real: crate::tuner::PlayState) -> (RStep, bool) {
+/// - A drop during the automatic restart (`restart`): the same, and it says
+///   "Reconnecting..." again when the network is back. It does not earn a second restart.
+fn radio_net(status: &RStatus, opened: bool, net_down: bool, restart: bool, up: bool, real: crate::tuner::PlayState) -> (RStep, bool) {
     use crate::tuner::PlayState;
     let mut r = RStep { status: None, opened, connect: Tm::Keep, stall: Tm::Keep, resume: Tm::Keep, drop: false };
     if !up {
         match status {
-            RStatus::Connecting | RStatus::Playing | RStatus::Buffering => {
+            RStatus::Connecting | RStatus::Reconnecting | RStatus::Playing | RStatus::Buffering => {
                 (r.connect, r.stall, r.resume) = (Tm::Kill, Tm::Kill, Tm::Kill);
                 r.status = Some(RStatus::NoNetwork);
             }
@@ -3422,7 +3468,7 @@ fn radio_net(status: &RStatus, opened: bool, net_down: bool, up: bool, real: cra
     if net_down && *status == RStatus::NoNetwork {
         if !opened {
             r.connect = Tm::Start;
-            r.status = Some(RStatus::Connecting);
+            r.status = Some(if restart { RStatus::Reconnecting } else { RStatus::Connecting });
         } else {
             r.status = Some(match real {
                 PlayState::Playing => RStatus::Playing,
@@ -3442,6 +3488,49 @@ fn resumed(from: i64, now: i64) -> bool {
     now - from >= RADIO_RESUME_TICKS
 }
 
+/// What the 15 s check after the network came back decides.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Resume {
+    /// the audio moved on, or the check no longer applies (paused, no network, failed)
+    Fine,
+    /// the audio is stuck: restart the same station once ("Reconnecting...")
+    Restart,
+    /// stuck, and this player already is the restart: "Connection lost"
+    Lost,
+}
+
+/// The 15 s check (criterion 12a). The check only runs on a player that opened, so the
+/// restart (which has not) never gets one: a restart that fails goes by the normal play
+/// rules (connect timeout, MediaFailed) to "Connection lost". `restart` is still checked
+/// here so a second restart can never come from this path.
+fn resume_check(status: &RStatus, restart: bool, from: i64, now: i64) -> Resume {
+    if matches!(status, RStatus::Paused | RStatus::NoNetwork | RStatus::Error(_) | RStatus::Idle) || resumed(from, now) {
+        Resume::Fine
+    } else if restart {
+        Resume::Lost
+    } else {
+        Resume::Restart
+    }
+}
+
+/// What the strip's play/stop button (or clicking the station playing) does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Toggle {
+    Resume,
+    Stop,
+    Play,
+}
+
+/// Paused: resume. Any other state with a player (connecting, reconnecting, playing,
+/// no network): stop, which also calls off an automatic restart. No player: play again.
+fn radio_toggle(has_player: bool, status: &RStatus) -> Toggle {
+    match (has_player, status) {
+        (true, RStatus::Paused) => Toggle::Resume,
+        (true, _) => Toggle::Stop,
+        (false, _) => Toggle::Play,
+    }
+}
+
 #[cfg(test)]
 mod radio_tests {
     use super::*;
@@ -3456,7 +3545,7 @@ mod radio_tests {
         let (mut st, mut opened) = (RStatus::Connecting, false);
         let mut last = None;
         for e in evs {
-            let r = radio_step(&st, opened, false, *e);
+            let r = radio_step(&st, opened, false, false, *e);
             opened = r.opened;
             if let Some(s) = r.status.clone() {
                 st = s;
@@ -3536,9 +3625,9 @@ mod radio_tests {
         let mut last = None;
         for s in steps {
             let r = match s {
-                Ok(e) => radio_step(&st, opened, down, *e),
+                Ok(e) => radio_step(&st, opened, down, false, *e),
                 Err(up) => {
-                    let (r, d) = radio_net(&st, opened, down, *up, real);
+                    let (r, d) = radio_net(&st, opened, down, false, *up, real);
                     down = d;
                     r
                 }
@@ -3619,13 +3708,13 @@ mod radio_tests {
     #[test]
     fn network_gone_while_connecting() {
         let (st0, opened) = (RStatus::Connecting, false);
-        let (r, down) = radio_net(&st0, opened, false, false, PlayState::Opening);
+        let (r, down) = radio_net(&st0, opened, false, false, false, PlayState::Opening);
         assert_eq!((r.status.clone(), down, r.connect), (Some(RStatus::NoNetwork), true, Tm::Kill));
         // back: connecting again, with its 10 s timeout
-        let (r, down) = radio_net(&RStatus::NoNetwork, opened, true, true, PlayState::Opening);
+        let (r, down) = radio_net(&RStatus::NoNetwork, opened, true, false, true, PlayState::Opening);
         assert_eq!((r.status, down, r.connect, r.resume), (Some(RStatus::Connecting), false, Tm::Start, Tm::Keep));
         // opening while there is no network keeps "No network"
-        let r = radio_step(&RStatus::NoNetwork, false, true, PlayEv::Opened);
+        let r = radio_step(&RStatus::NoNetwork, false, true, false, PlayEv::Opened);
         assert_eq!((r.status, r.opened), (None, true));
     }
 
@@ -3633,11 +3722,116 @@ mod radio_tests {
     fn network_events_leave_idle_and_errors_alone() {
         for st in [RStatus::Idle, RStatus::Error(RADIO_LOST.into())] {
             for up in [false, true] {
-                let (r, _) = radio_net(&st, true, !up, up, PlayState::Playing);
+                let (r, _) = radio_net(&st, true, !up, false, up, PlayState::Playing);
                 assert_eq!(r.status, None);
                 assert_eq!((r.connect, r.stall, r.resume, r.drop), (Tm::Keep, Tm::Keep, Tm::Keep, false));
             }
         }
+    }
+
+    /// The automatic restart's own rules: feed player events and network changes to a
+    /// restart player (Reconnecting, not opened, `restart` set) and follow `restart` the
+    /// way `radio_apply` and `radio_drop_player` do.
+    fn run_restart(steps: &[std::result::Result<PlayEv, bool>]) -> (RStep, RStatus, bool) {
+        let (mut st, mut opened, mut down, mut restart) = (RStatus::Reconnecting, false, false, true);
+        let mut last = None;
+        for s in steps {
+            let r = match s {
+                Ok(e) => radio_step(&st, opened, down, restart, *e),
+                Err(up) => {
+                    let (r, d) = radio_net(&st, opened, down, restart, *up, PlayState::Opening);
+                    down = d;
+                    r
+                }
+            };
+            opened = r.opened;
+            if opened || r.drop {
+                restart = false;
+            }
+            if let Some(s) = r.status.clone() {
+                st = s;
+            }
+            last = Some(r);
+        }
+        (last.expect("steps"), st, restart)
+    }
+
+    const MIN: i64 = 60 * 10_000_000;
+
+    #[test]
+    fn a_stuck_stream_after_the_network_returns_is_restarted_once() {
+        // the 15 s check finds the position unchanged: restart, not "Connection lost"
+        for st in [RStatus::Playing, RStatus::Buffering] {
+            assert_eq!(resume_check(&st, false, MIN, MIN), Resume::Restart);
+        }
+        // the audio moved on: nothing to do
+        assert_eq!(resume_check(&RStatus::Playing, false, MIN, MIN + 2 * 10_000_000), Resume::Fine);
+        // paused, no network again, already failed, stopped: the check no longer applies
+        for st in [RStatus::Paused, RStatus::NoNetwork, RStatus::Error(RADIO_LOST.into()), RStatus::Idle] {
+            assert_eq!(resume_check(&st, false, MIN, MIN), Resume::Fine);
+        }
+        // the restart opens and plays: the strip says Playing and the normal rules apply
+        let (r, st, restart) = run_restart(&[Ok(PlayEv::Opened)]);
+        assert_eq!((st, r.connect, r.drop, restart), (RStatus::Playing, Tm::Kill, false, false));
+        let (_, st, restart) = run_restart(&[Ok(BUF), Ok(PLAY)]);
+        assert_eq!((st, restart), (RStatus::Playing, false));
+        // buffering before it opens is not a stall, and it keeps saying "Reconnecting..."
+        let (r, st, _) = run_restart(&[Ok(BUF)]);
+        assert_eq!((st, r.stall), (RStatus::Reconnecting, Tm::Keep));
+    }
+
+    #[test]
+    fn a_failed_restart_is_connection_lost_and_there_is_no_second_one() {
+        // MediaFailed or the stream ending before it opened: "Connection lost", whatever
+        // the reason the player gives, and the player is dropped
+        for e in [PlayEv::Failed(Fail::Offline), PlayEv::Failed(Fail::Network), PlayEv::Failed(Fail::Format), PlayEv::Ended] {
+            let (r, st, restart) = run_restart(&[Ok(e)]);
+            assert!(r.drop && !restart);
+            assert_eq!((st, r.connect), (RStatus::Error(RADIO_LOST.into()), Tm::Kill));
+        }
+        // (the 10 s connect timeout says "Connection lost" for a restart in
+        // `on_radio_timeout`, from the same `restart` flag)
+        // a check that ever ran on the restart would not restart again
+        assert_eq!(resume_check(&RStatus::Playing, true, MIN, MIN), Resume::Lost);
+        assert_eq!(resume_check(&RStatus::Reconnecting, true, MIN, MIN), Resume::Lost);
+    }
+
+    #[test]
+    fn stop_during_reconnecting_cancels_the_restart() {
+        // the strip button and clicking the station both stop it
+        assert_eq!(radio_toggle(true, &RStatus::Reconnecting), Toggle::Stop);
+        assert_eq!(radio_toggle(true, &RStatus::NoNetwork), Toggle::Stop);
+        assert_eq!(radio_toggle(true, &RStatus::Paused), Toggle::Resume);
+        assert_eq!(radio_toggle(false, &RStatus::Error(RADIO_LOST.into())), Toggle::Play);
+        // Stop drops the player (`radio_drop_player` kills all three timers and clears
+        // `restart`), and the strip shows Idle: a late resume check finds no player, and
+        // events from the dropped player are ignored by their generation
+        assert_eq!(resume_check(&RStatus::Idle, false, MIN, MIN), Resume::Fine);
+        let r = RadioUi { status: RStatus::Reconnecting, ..Default::default() };
+        assert!(r.active());
+    }
+
+    #[test]
+    fn a_new_drop_during_the_restart() {
+        // the network goes again while the restart connects: "No network", the player is
+        // kept and its connect timer stops
+        let (r, st, restart) = run_restart(&[Err(false)]);
+        assert_eq!((st, r.connect, r.drop, restart), (RStatus::NoNetwork, Tm::Kill, false, true));
+        // back: "Reconnecting..." again with a fresh 10 s connect timeout, no resume check
+        let (r, st, restart) = run_restart(&[Err(false), Err(true)]);
+        assert_eq!((st, r.connect, r.resume, restart), (RStatus::Reconnecting, Tm::Start, Tm::Keep, true));
+        // it then fails: "Connection lost", not a second restart
+        let (r, st, _) = run_restart(&[Err(false), Err(true), Ok(PlayEv::Failed(Fail::Network))]);
+        assert!(r.drop);
+        assert_eq!(st, RStatus::Error(RADIO_LOST.into()));
+        // or it opens after all: Playing
+        let (_, st, restart) = run_restart(&[Err(false), Err(true), Ok(PlayEv::Opened)]);
+        assert_eq!((st, restart), (RStatus::Playing, false));
+        // a restart that played and then loses the network is a new drop: its own 15 s
+        // check may restart once more
+        let (r, st, restart) = run_restart(&[Ok(PlayEv::Opened), Ok(PLAY), Err(false), Err(true)]);
+        assert_eq!((st.clone(), r.resume, restart), (RStatus::Buffering, Tm::Start, false));
+        assert_eq!(resume_check(&st, restart, MIN, MIN), Resume::Restart);
     }
 
     #[test]
@@ -3832,6 +4026,8 @@ mod preview {
             render(&a, "radio_paused");
             a.rad.status = RStatus::NoNetwork;
             render(&a, "radio_no_network");
+            a.rad.status = RStatus::Reconnecting;
+            render(&a, "radio_reconnecting");
             a.rad.now = Some(list[2].clone());
             a.rad.status = RStatus::Error("Station not responding".into());
             render(&a, "radio_error");
