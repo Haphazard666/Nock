@@ -52,6 +52,8 @@ pub enum BarAct {
     Brightness,
     Battery,
     Clock,
+    /// The Claude usage item: hover for the tooltip, click for the Usage tab.
+    Usage,
 }
 
 pub struct Bar {
@@ -229,6 +231,7 @@ impl App {
         let clock24 = self.cfg.clock_24h;
         let clock_style = self.cfg.clock_style;
         let stats = self.stats;
+        let usage_view = crate::usage::bar_view(&self.usage, self.cfg.usage_style, self.cfg.usage_warn, self.cfg.usage_crit, crate::usage::now_utc());
         let accent = self.accent;
         let active = self.pop_kind();
         // connecting: the icon breathes while a Wi-Fi / Bluetooth attempt is running
@@ -390,6 +393,20 @@ impl App {
             let r = item(118.0);
             g.text(&format!("CPU {cpu}%  RAM {mem}%"), r, &f.small, th.t2, Align::Center);
         }
+
+        // Claude usage, left of CPU / RAM. It only takes the room right of the notch, so it
+        // never pushes another item off; when that room is short it is clipped (text ends in "...").
+        if let Some(v) = &usage_view {
+            let want = usage_width(g, v);
+            let room = x - USAGE_GAP - (w / 2.0 + NOTCH_CLEAR);
+            if room >= USAGE_MIN_W {
+                let cw = want.min(room);
+                let r = Rect::new(x - USAGE_GAP - cw, item_y + 1.0, cw, item_h - 2.0);
+                draw_usage(g, v, r, bar.hot == Some(BarAct::Usage));
+                hits.push((r, BarAct::Usage));
+                x = r.x;
+            }
+        }
         bar.left_x = x;
 
         let _ = g.end();
@@ -477,8 +494,127 @@ impl App {
     }
 
     fn bar_click(&mut self, act: BarAct, anchor: i32) {
+        if act == BarAct::Usage {
+            self.open_usage_page();
+            return;
+        }
         self.open_pop(act, anchor);
     }
+}
+
+// ------------------------------------------------------------ usage item --
+
+/// Room kept free on each side of the screen's centre for the notch (the app name keeps the
+/// same distance on the left).
+const NOTCH_CLEAR: f32 = 170.0;
+/// Gap between the usage chip and the item to its right.
+const USAGE_GAP: f32 = 6.0;
+/// Narrower than this and the chip is left out rather than squeezed.
+const USAGE_MIN_W: f32 = 28.0;
+const CHIP_PAD: f32 = 8.0;
+const MINI_BAR_W: f32 = 36.0;
+const MINI_BAR_H: f32 = 6.0;
+const RING_D: f32 = 16.0;
+
+// Colours from the design board. Blue and amber only, plus a symbol: no red / green.
+const U_TEXT: Color = Color::rgb(0xe6, 0xe8, 0xec);
+const U_CHIP: Color = Color::rgb(0x2f, 0x34, 0x40);
+const U_FILL: Color = Color::rgb(0x5b, 0x9b, 0xff);
+const U_TRACK: Color = Color::rgb(0x34, 0x39, 0x44);
+/// The ring's track: lighter than the bar track, or it vanishes on the chip (design board).
+const U_RING_TRACK: Color = Color::rgb(0x44, 0x4a, 0x57);
+const U_AMBER: Color = Color::rgb(0xf2, 0xa9, 0x3b);
+const U_CLOSE_CHIP: Color = Color::rgb(0x3a, 0x2f, 0x1c);
+const U_CRIT_TEXT: Color = Color::rgb(0x1b, 0x13, 0x00);
+const U_STALE_TEXT: Color = Color::rgb(0x8a, 0x90, 0x9c);
+const U_STALE_CHIP: Color = Color::rgb(0x26, 0x29, 0x30);
+
+/// (text colour, chip colour) for a state. Stale wins over the level.
+pub(crate) fn usage_colors(v: &crate::usage::BarView) -> (Color, Color) {
+    use crate::usage::Level;
+    if v.stale {
+        return (U_STALE_TEXT, U_STALE_CHIP);
+    }
+    match v.level {
+        Level::Normal => (U_TEXT, U_CHIP),
+        Level::Close => (U_AMBER, U_CLOSE_CHIP),
+        Level::Crit => (U_CRIT_TEXT, U_AMBER),
+    }
+}
+
+fn usage_font<'a>(g: &'a Gfx, v: &crate::usage::BarView) -> &'a Font {
+    if v.stale {
+        &g.fonts.small_italic
+    } else if v.level == crate::usage::Level::Crit {
+        &g.fonts.small_bold
+    } else {
+        &g.fonts.small
+    }
+}
+
+/// The chip's natural width.
+fn usage_width(g: &Gfx, v: &crate::usage::BarView) -> f32 {
+    use crate::usage::Shape;
+    let f = usage_font(g, v);
+    let tw = |s: &str| g.text_width(s, f);
+    let inner = match &v.shape {
+        Shape::Text => tw(&v.label()),
+        Shape::Ring(_) => RING_D + 6.0 + tw(&v.label()),
+        Shape::Bars(bars) => {
+            let each: f32 = bars.iter().map(|(name, ..)| tw(name) + 4.0 + MINI_BAR_W).sum();
+            tw(&v.prefix) + each + 8.0 * (bars.len().max(1) - 1) as f32 + tw(&v.suffix)
+        }
+    };
+    (inner + 2.0 * CHIP_PAD).ceil()
+}
+
+/// Paint the chip into `r` (clipped to it when `r` is narrower than the chip wants).
+fn draw_usage(g: &Gfx, v: &crate::usage::BarView, r: Rect, hot: bool) {
+    use crate::usage::Shape;
+    let (fg, chip) = usage_colors(v);
+    let f = usage_font(g, v);
+    g.fill_rrect(r, 5.0, chip);
+    if hot {
+        g.fill_rrect(r, 5.0, Color::white(0.08));
+    }
+    let inner = Rect::new(r.x + CHIP_PAD, r.y, (r.w - 2.0 * CHIP_PAD).max(0.0), r.h);
+    g.clipped(inner, || match &v.shape {
+        Shape::Text => g.text(&v.label(), inner, f, fg, Align::Left),
+        Shape::Ring(frac) => {
+            let (cx, cy) = (inner.x + RING_D / 2.0, inner.cy());
+            let ring = if v.stale { U_STALE_TEXT } else if v.level == crate::usage::Level::Normal { U_FILL } else { U_AMBER };
+            g.stroke_arc(cx, cy, 6.0, 1.0, 2.5, U_RING_TRACK);
+            g.stroke_arc(cx, cy, 6.0, *frac, 2.5, ring);
+            let tx = inner.x + RING_D + 6.0;
+            g.text(&v.label(), Rect::new(tx, inner.y, (inner.x + inner.w - tx).max(0.0), inner.h), f, fg, Align::Left);
+        }
+        Shape::Bars(bars) => {
+            // one run of text at `x`, moving `x` past it
+            let put = |s: &str, x: &mut f32| {
+                let w = g.text_width(s, f);
+                g.text(s, Rect::new(*x, inner.y, w + 1.0, inner.h), f, fg, Align::Left);
+                *x += w;
+            };
+            let mut x = inner.x;
+            put(&v.prefix, &mut x);
+            for (i, (name, frac, warm)) in bars.iter().enumerate() {
+                if i > 0 {
+                    x += 8.0;
+                }
+                put(name, &mut x);
+                x += 4.0;
+                let track = Rect::new(x, inner.cy() - MINI_BAR_H / 2.0, MINI_BAR_W, MINI_BAR_H);
+                g.fill_rrect(track, MINI_BAR_H / 2.0, U_TRACK);
+                let fill_c = if v.stale { U_STALE_TEXT } else if *warm { U_AMBER } else { U_FILL };
+                let fw = (MINI_BAR_W * frac).max(if *frac > 0.0 { MINI_BAR_H } else { 0.0 });
+                if fw > 0.0 {
+                    g.fill_rrect(Rect::new(track.x, track.y, fw, MINI_BAR_H), MINI_BAR_H / 2.0, fill_c);
+                }
+                x += MINI_BAR_W;
+            }
+            put(&v.suffix, &mut x);
+        }
+    });
 }
 
 fn draw_hover(g: &Gfx, c: Color, r: Rect, on: bool) {

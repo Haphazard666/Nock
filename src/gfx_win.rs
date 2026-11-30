@@ -41,6 +41,9 @@ pub struct Fonts {
     pub title: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
+    /// `small` in bold and in italic (the usage item's critical and stale states).
+    pub small_bold: IDWriteTextFormat,
+    pub small_italic: IDWriteTextFormat,
     pub menu: IDWriteTextFormat,
     pub tiny: IDWriteTextFormat,
     pub big: IDWriteTextFormat,
@@ -60,6 +63,8 @@ pub struct Gfx {
     dib: HBITMAP,
     old: HGDIOBJ,
     pub fonts: Fonts,
+    /// kept to measure text (`text_width`)
+    dw: IDWriteFactory,
     /// whole-window opacity used by `present` (255 = solid); lets a window fade
     alpha: std::cell::Cell<u8>,
     /// backing bitmap size; only the test snapshot helper reads it
@@ -114,6 +119,7 @@ impl Gfx {
                 dib,
                 old,
                 fonts,
+                dw,
                 alpha: std::cell::Cell::new(255),
                 dims: (max_w, max_h),
             })
@@ -265,6 +271,52 @@ impl Gfx {
                 width,
                 None,
             );
+        }
+    }
+
+    /// Width of `s` set in `f`, in logical px (trailing spaces included).
+    pub fn text_width(&self, s: &str, f: &IDWriteTextFormat) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let w: Vec<u16> = s.encode_utf16().collect();
+            let Ok(layout) = self.dw.CreateTextLayout(&w, f, 4096.0, 64.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_err() {
+                return 0.0;
+            }
+            m.widthIncludingTrailingWhitespace
+        }
+    }
+
+    /// A ring segment: `frac` (0 to 1) of a circle, clockwise from 12 o'clock.
+    pub fn stroke_arc(&self, cx: f32, cy: f32, rad: f32, frac: f32, width: f32, c: Color) {
+        let frac = frac.clamp(0.0, 1.0);
+        if frac <= 0.0 {
+            return;
+        }
+        unsafe {
+            self.brush.SetColor(&c.d2d());
+            if frac >= 0.999 {
+                let e = D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: cx, Y: cy }, radiusX: rad, radiusY: rad };
+                self.rt.DrawEllipse(&e, &self.brush, width, None);
+                return;
+            }
+            let a = frac * std::f32::consts::TAU;
+            let Ok(geo) = self.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(windows_numerics::Vector2 { X: cx, Y: cy - rad }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: windows_numerics::Vector2 { X: cx + rad * a.sin(), Y: cy - rad * a.cos() },
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if frac > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            self.rt.DrawGeometry(&geo, &self.brush, width, None);
         }
     }
 
@@ -489,13 +541,13 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
         } else {
             w!("Segoe MDL2 Assets")
         };
-        let text =
-            |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| -> Result<IDWriteTextFormat> {
+        let styled =
+            |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, style: DWRITE_FONT_STYLE, size: f32| -> Result<IDWriteTextFormat> {
                 let f = dw.CreateTextFormat(
                     family,
                     None,
                     weight,
-                    DWRITE_FONT_STYLE_NORMAL,
+                    style,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     w!("en-us"),
@@ -512,11 +564,14 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
                 }
                 Ok(f)
             };
+        let text = |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| styled(family, weight, DWRITE_FONT_STYLE_NORMAL, size);
         let ui = w!("Segoe UI");
         Ok(Fonts {
             title: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
             body: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
             small: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+            small_bold: text(ui, DWRITE_FONT_WEIGHT_BOLD, 12.0)?,
+            small_italic: styled(ui, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC, 12.0)?,
             menu: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0)?,
             tiny: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
             big: text(ui, DWRITE_FONT_WEIGHT_LIGHT, 34.0)?,

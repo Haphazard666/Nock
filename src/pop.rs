@@ -24,6 +24,8 @@ pub const T_TIP: usize = 12;
 /// Clears the "Connected / Couldn't connect" message after a few seconds.
 pub const T_LINKMSG: usize = 13;
 const TIP_W: f32 = 250.0;
+/// The Claude usage tooltip: one row per limit, as wide as a dropdown.
+const USAGE_TIP_W: f32 = POP_W;
 
 const GREEN: Color = Color(0.45, 0.85, 0.5, 1.0);
 const RED: Color = Color(1.0, 0.45, 0.4, 1.0);
@@ -160,6 +162,8 @@ impl App {
             BarAct::Volume => self.read_volume(),
             BarAct::Brightness => sys::brightness_load(self.hwnd.0 as isize),
             BarAct::Battery | BarAct::Clock => {}
+            // the usage item opens the Usage tab instead (`bar_click`)
+            BarAct::Usage => return,
         }
         let _ = self.radio.tx.send(crate::radio::Req::Refresh);
         let Some(p) = self.pop.as_mut() else { return };
@@ -295,7 +299,7 @@ impl App {
     pub fn bar_hover_changed(&mut self, hot: Option<BarAct>) {
         let full_open = self.pop_kind().is_some() && !self.pop_is_tip();
         match hot {
-            Some(BarAct::Wifi) | Some(BarAct::Bluetooth) if !full_open => {
+            Some(BarAct::Wifi) | Some(BarAct::Bluetooth) | Some(BarAct::Usage) if !full_open => {
                 self.set_timer(T_TIP, 350);
             }
             _ => {
@@ -313,7 +317,7 @@ impl App {
             return;
         }
         let hot = self.bar.as_ref().and_then(|b| b.hot);
-        if let Some(k @ (BarAct::Wifi | BarAct::Bluetooth)) = hot {
+        if let Some(k @ (BarAct::Wifi | BarAct::Bluetooth | BarAct::Usage)) = hot {
             if let Some(a) = self.bar_anchor(k) {
                 self.show_tip(k, a);
             }
@@ -327,6 +331,8 @@ impl App {
             BarAct::Bluetooth => {
                 let _ = self.radio.tx.send(crate::radio::Req::Devices);
             }
+            // drawn from the cached snapshot: nothing to fetch
+            BarAct::Usage => {}
             _ => return,
         }
         let Some(p) = self.pop.as_mut() else { return };
@@ -445,7 +451,11 @@ impl App {
             Some(k) => k,
             None => return,
         };
-        let tip_mode = self.pop_is_tip() && matches!(kind, BarAct::Wifi | BarAct::Bluetooth);
+        let tip_mode = self.pop_is_tip() && matches!(kind, BarAct::Wifi | BarAct::Bluetooth | BarAct::Usage);
+        let usage_snap = self.usage.snap.clone();
+        let usage_now = crate::usage::now_utc();
+        let usage_stale = self.usage.stale(usage_now);
+        let (usage_warn, usage_crit) = (self.cfg.usage_warn, self.cfg.usage_crit);
         let phase = self.link_phase;
         let link_msg = self.link_msg.clone();
         let bt_busy = self.bt_busy.clone();
@@ -463,7 +473,11 @@ impl App {
         let mon = self.mon;
         let Some(p) = self.pop.as_mut() else { return };
         let g = &p.gfx;
-        let w = if tip_mode { TIP_W } else { POP_W };
+        let w = match (tip_mode, kind) {
+            (true, BarAct::Usage) => USAGE_TIP_W,
+            (true, _) => TIP_W,
+            _ => POP_W,
+        };
         let surf = if light {
             Color(0.97, 0.97, 0.98, 0.95)
         } else {
@@ -513,6 +527,55 @@ impl App {
         };
 
         match kind {
+            // only ever shown as the hover tooltip
+            BarAct::Usage => {
+                use crate::usage::{countdown, level, local_day_time, stale_text, updated_text, Level};
+                let off = crate::cal::now().1;
+                let now = usage_now;
+                let plan = usage_snap.as_ref().and_then(|s| s.plan.clone()).unwrap_or_default();
+                let yy = y;
+                ops.push(Box::new(move |g, _h, _| {
+                    g.text("Claude usage", Rect::new(16.0, yy, 150.0, 24.0), &g.fonts.menu, th.t1, Align::Left);
+                    g.text(&plan, Rect::new(w - 16.0 - 100.0, yy, 100.0, 24.0), &g.fonts.small, th.t2, Align::Right);
+                }));
+                y += 30.0;
+                match &usage_snap {
+                    None => {
+                        ops.push(note("No usage data yet".into(), y, th.t2));
+                        y += 24.0;
+                    }
+                    Some(s) => {
+                        for l in &s.limits {
+                            let name = l.name.clone();
+                            // "close" is told by the symbol, not by colour
+                            let mark = if level(l.percent, usage_warn, usage_crit) == Level::Normal { "" } else { "\u{25B2} " };
+                            let pct = format!("{mark}{:.0}%", l.percent.max(0.0));
+                            let when = match l.resets_at {
+                                None => "not started".to_string(),
+                                Some(r) if r <= now => "resetting...".to_string(),
+                                Some(r) => format!("{} \u{00B7} {}", countdown(r, now), local_day_time(r, off)),
+                            };
+                            let yy = y;
+                            ops.push(Box::new(move |g, _h, _| {
+                                g.text(&name, Rect::new(16.0, yy, 84.0, 22.0), &g.fonts.small, th.t1, Align::Left);
+                                g.text(&pct, Rect::new(96.0, yy, 50.0, 22.0), &g.fonts.small, th.t1, Align::Right);
+                                g.text(&when, Rect::new(152.0, yy, w - 168.0, 22.0), &g.fonts.small, th.t2, Align::Right);
+                            }));
+                            y += 22.0;
+                        }
+                        y += 5.0;
+                        ops.push(line(y));
+                        y += 6.0;
+                        ops.push(note(updated_text(s.fetched_at, now), y, th.t2));
+                        y += 22.0;
+                    }
+                }
+                if let Some(r) = usage_stale {
+                    ops.push(note(format!("? {}", stale_text(r)), y, th.t2));
+                    y += 22.0;
+                }
+                y += 6.0;
+            }
             BarAct::Wifi if tip_mode => {
                 ops.push(title("Wi-Fi", y));
                 y += 28.0;

@@ -431,6 +431,7 @@ fn tab_label(p: Page) -> &'static str {
         Page::Apps => "Apps",
         Page::Game => "Games",
         Page::Power => "Power",
+        Page::Usage => "Usage",
     }
 }
 
@@ -475,7 +476,9 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let pages = a.pages();
     let rects = tab_rects(&pages);
     let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
-    g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));
+    if a.tab_w > 0.5 {
+        g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));
+    }
     for (i, p) in pages.iter().enumerate() {
         let r = rects[i];
         let act = Act::Tab(*p);
@@ -505,6 +508,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Page::Stats => page_stats(a, ca),
         Page::Power => page_power(a, ca, hits),
         Page::Radio => page_radio(a, ca, hits),
+        Page::Usage => page_usage(a, ca),
         Page::Game => {
             let (ox, oy) = ((EXP_W - crate::game::W) / 2.0, 14.0);
             if a.hub.is_playing() {
@@ -788,6 +792,12 @@ fn stat_tile(g: &Gfx, r: Rect, glyph: char, label: &str, value: &str, note: &str
         g.fill_rrect(bar, 2.5, Color::white(0.10 * ca));
         g.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * fr.clamp(0.0, 1.0)).max(5.0), bar.h), 2.5, col.fade(ca));
     }
+}
+
+/// The Usage tab: a placeholder until U3 fills it.
+fn page_usage(a: &App, ca: f32) {
+    let g = &a.gfx;
+    g.text("Usage tab coming in U3", Rect::new(0.0, 70.0, EXP_W, 30.0), &g.fonts.body, T2.fade(ca), Align::Center);
 }
 
 fn page_stats(a: &App, ca: f32) {
