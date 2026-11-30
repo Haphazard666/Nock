@@ -435,16 +435,40 @@ fn tab_label(p: Page) -> &'static str {
     }
 }
 
-/// Where each of these tabs sits in the top row, in the same order.
-pub fn tab_rects(pages: &[Page]) -> Vec<Rect> {
+/// The tab row: from right of the pin to left of the collapse button.
+const TAB_ROW: (f32, f32) = (46.0, EXP_W - 46.0);
+/// The smallest gap between two tabs.
+const TAB_MIN_GAP: f32 = 2.0;
+
+/// Each tab's width in the row.
+fn tab_widths(pages: &[Page]) -> Vec<f32> {
     // rough text width: narrow letters count less, so the gaps between tabs look even
     let text_w = |s: &str| -> f32 {
         s.chars().map(|c| match c { 'i' | 'l' | 't' | 'f' | 'j' | 'r' | 'I' => 3.4, 'm' | 'w' | 'M' | 'W' => 9.6, _ => 6.7 }).sum()
     };
-    let widths: Vec<f32> = pages.iter().map(|p| if *p == Page::Radio { 32.0 } else { text_w(tab_label(*p)) + 16.0 }).collect();
+    pages.iter().map(|p| if *p == Page::Radio { 32.0 } else { text_w(tab_label(*p)) + 16.0 }).collect()
+}
+
+/// Do these tabs fit the row at the smallest gap, clear of the pin and collapse buttons?
+pub fn tab_row_fits(pages: &[Page]) -> bool {
+    let total: f32 = tab_widths(pages).iter().sum::<f32>() + TAB_MIN_GAP * (pages.len().max(1) as f32 - 1.0);
+    total <= TAB_ROW.1 - TAB_ROW.0 + 0.01
+}
+
+/// The name a tab has in the tray's Tabs menu (the Radio tab's button is an icon).
+pub fn tab_menu_label(p: Page) -> &'static str {
+    match p {
+        Page::Radio => "Radio",
+        _ => tab_label(p),
+    }
+}
+
+/// Where each of these tabs sits in the top row, in the same order.
+pub fn tab_rects(pages: &[Page]) -> Vec<Rect> {
+    let widths = tab_widths(pages);
     let total: f32 = widths.iter().sum();
-    let (left, right) = (46.0, EXP_W - 46.0);
-    let gap = ((right - left - total) / (pages.len().max(2) as f32 - 1.0)).clamp(2.0, 12.0);
+    let (left, right) = TAB_ROW;
+    let gap = ((right - left - total) / (pages.len().max(2) as f32 - 1.0)).clamp(TAB_MIN_GAP, 12.0);
     let used = total + gap * (pages.len().max(1) as f32 - 1.0);
     let mut x = left + (right - left - used) / 2.0;
     widths
@@ -508,7 +532,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Page::Stats => page_stats(a, ca),
         Page::Power => page_power(a, ca, hits),
         Page::Radio => page_radio(a, ca, hits),
-        Page::Usage => page_usage(a, ca),
+        Page::Usage => page_usage(a, ca, hits),
         Page::Game => {
             let (ox, oy) = ((EXP_W - crate::game::W) / 2.0, 14.0);
             if a.hub.is_playing() {
@@ -794,10 +818,150 @@ fn stat_tile(g: &Gfx, r: Rect, glyph: char, label: &str, value: &str, note: &str
     }
 }
 
-/// The Usage tab: a placeholder until U3 fills it.
-fn page_usage(a: &App, ca: f32) {
+// Usage tab colours (design board 2). Blue and amber only: no red / green.
+const U_BLUE: Color = Color::rgb(0x5b, 0x9b, 0xff);
+const U_TRACK: Color = Color::rgb(0x34, 0x39, 0x44);
+const U_AMBER: Color = Color::rgb(0xf2, 0xa9, 0x3b);
+const U_PRODUCT: Color = Color::rgb(0x8f, 0xb6, 0xff);
+const U_TICK: Color = Color::rgb(0xe6, 0xe8, 0xec);
+
+/// Split `s` into at most two lines that fit `w` (the second is cut with "..." by the font).
+fn two_lines(g: &Gfx, s: &str, f: &Font, w: f32) -> Vec<String> {
+    if g.text_width(s, f) <= w {
+        return vec![s.to_string()];
+    }
+    let words: Vec<&str> = s.split(' ').collect();
+    let mut first = String::new();
+    let mut i = 0;
+    while i < words.len() {
+        let next = if first.is_empty() { words[i].to_string() } else { format!("{first} {}", words[i]) };
+        if g.text_width(&next, f) > w && !first.is_empty() {
+            break;
+        }
+        first = next;
+        i += 1;
+    }
+    let rest = words[i..].join(" ");
+    if rest.is_empty() { vec![first] } else { vec![first, rest] }
+}
+
+/// The Usage tab: one meter per limit (left), this week by product, the stale hint and the
+/// refresh button (right / bottom). Reads `a.usage` only.
+fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    use crate::usage::{meters, stale_hint, tab_title, updated_text, Level};
     let g = &a.gfx;
-    g.text("Usage tab coming in U3", Rect::new(0.0, 70.0, EXP_W, 30.0), &g.fonts.body, T2.fade(ca), Align::Center);
+    let f = &g.fonts;
+    let now = crate::usage::now_utc();
+    let snap = a.usage.snap.as_ref();
+    let stale = a.usage.stale(now);
+    // stale: the numbers stay, dimmed
+    let dim = if stale.is_some() { 0.45 } else { 1.0 };
+    let num = if stale.is_some() { T2 } else { T1 };
+    let (l, lw) = (24.0, 316.0);
+    let (rx, rw) = (364.0, EXP_W - 24.0 - 364.0);
+
+    // header: plan left, "updated N min ago" right
+    g.text(&tab_title(snap), Rect::new(l, 0.0, 300.0, 20.0), &f.menu, T1.fade(ca), Align::Left);
+    if let Some(s) = snap {
+        g.text(&updated_text(s.fetched_at, now), Rect::new(EXP_W - 24.0 - 220.0, 0.0, 220.0, 20.0), &f.tiny, T2.fade(ca), Align::Right);
+    }
+
+    match snap {
+        None => {
+            let msg = if a.usage.error.is_some() { "No usage data yet" } else { "Loading usage\u{2026}" };
+            g.text(msg, Rect::new(l, 40.0, lw, 22.0), &f.small, T2.fade(ca), Align::Left);
+        }
+        Some(s) => {
+            let ms = meters(s, a.cfg.usage_warn, a.cfg.usage_crit, now, crate::cal::now().1);
+            let has_forecast = ms.iter().any(|m| m.forecast.is_some());
+            let top = 21.0;
+            let bottom = 167.0 - if has_forecast { 14.0 } else { 0.0 };
+            let full_h = 44.0;
+            let compact = ms.len() as f32 * full_h > bottom - top + 0.5;
+            let row_h = if compact { 26.0 } else { full_h };
+            let fit = (((bottom - top) / row_h).floor() as usize).max(1);
+            let shown = if ms.len() > fit { fit - 1 } else { ms.len() };
+            let mut y = top;
+            for m in ms.iter().take(shown) {
+                let warm = m.level != Level::Normal;
+                let fill = if warm { U_AMBER } else { U_BLUE };
+                let pct_col = if warm && stale.is_none() { U_AMBER } else { num };
+                if compact {
+                    g.text(&m.name, Rect::new(l, y, 150.0, 16.0), &f.small, num.fade(ca), Align::Left);
+                    g.text(&m.reset, Rect::new(l + 150.0, y, lw - 150.0 - 56.0, 16.0), &f.tiny, T2.fade(ca), Align::Left);
+                    g.text(&m.pct, Rect::new(l + lw - 56.0, y, 56.0, 16.0), &f.small, pct_col.fade(ca), Align::Right);
+                } else {
+                    g.text(&m.name, Rect::new(l, y, lw - 80.0, 18.0), &f.small, num.fade(ca), Align::Left);
+                    g.text(&m.pct, Rect::new(l + lw - 80.0, y - 1.0, 80.0, 20.0), &f.title, pct_col.fade(ca), Align::Right);
+                }
+                let bar_y = y + if compact { 17.0 } else { 20.0 };
+                let bar_h = if compact { 6.0 } else { 8.0 };
+                let track = Rect::new(l, bar_y, lw, bar_h);
+                g.fill_rrect(track, bar_h / 2.0, U_TRACK.fade(ca));
+                if m.frac > 0.0 {
+                    let fw = (lw * m.frac).max(bar_h);
+                    g.fill_rrect(Rect::new(l, bar_y, fw, bar_h), bar_h / 2.0, fill.fade(dim * ca));
+                }
+                // the pace tick: where an even pace would put you now
+                if let Some(t) = m.tick {
+                    let tx = (l + lw * t - 1.0).clamp(l, l + lw - 2.0);
+                    g.fill_rrect(Rect::new(tx, bar_y - 3.0, 2.0, bar_h + 6.0), 1.0, U_TICK.fade(dim * ca));
+                }
+                if !compact {
+                    g.text(&m.reset, Rect::new(l, bar_y + bar_h + 2.0, lw, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+                }
+                y += row_h;
+                if let Some(fc) = &m.forecast {
+                    g.text(fc, Rect::new(l, y - 2.0, lw, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+                    y += 14.0;
+                }
+            }
+            if shown < ms.len() {
+                g.text(&format!("+{} more", ms.len() - shown), Rect::new(l, y, lw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+            }
+            // legend
+            let ly = 168.0;
+            g.fill_rrect(Rect::new(l + 1.0, ly + 1.0, 2.0, 12.0), 1.0, U_TICK.fade(ca));
+            g.text("white tick = where an even pace would put you", Rect::new(l + 10.0, ly, lw - 10.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+            // this week by product
+            g.text("This week by product", Rect::new(rx, 24.0, rw, 18.0), &f.small, T1.fade(ca), Align::Left);
+            let mut py = 46.0;
+            for p in s.products.iter().take(4) {
+                g.text(&p.name, Rect::new(rx, py, rw - 44.0, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+                g.text(&format!("{:.0}%", p.percent), Rect::new(rx + rw - 44.0, py, 44.0, 14.0), &f.tiny, num.fade(ca), Align::Right);
+                let tr = Rect::new(rx, py + 16.0, rw, 4.0);
+                g.fill_rrect(tr, 2.0, U_TRACK.fade(ca));
+                let frac = (p.percent / 100.0).clamp(0.0, 1.0);
+                if frac > 0.0 {
+                    g.fill_rrect(Rect::new(rx, py + 16.0, (rw * frac).max(4.0), 4.0), 2.0, U_PRODUCT.fade(dim * ca));
+                }
+                py += 23.0;
+            }
+            if s.products.is_empty() {
+                g.text("No split from the server", Rect::new(rx, py, rw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+            }
+        }
+    }
+
+    // stale hint (two lines at most), right column
+    if let Some(r) = stale {
+        let hint = format!("? {}", stale_hint(r, snap.map(|s| s.fetched_at), now));
+        for (i, line) in two_lines(g, &hint, &f.tiny, rw).iter().enumerate() {
+            g.text(line, Rect::new(rx, 140.0 + i as f32 * 13.0, rw, 14.0), &f.tiny, T1.fade(ca), Align::Left);
+        }
+    }
+
+    // footer: source and the refresh button (off for 5 s after a click)
+    g.text("Source: claude.ai account \u{00B7} every 2 min", Rect::new(l, 182.0, 360.0, 18.0), &f.tiny, T3.fade(ca), Align::Left);
+    let btn = Rect::new(EXP_W - 24.0 - 76.0, 179.0, 76.0, 24.0);
+    let ready = a.usage_refresh_ready();
+    if ready {
+        hits.push(Hit { r: btn, act: Act::UsageRefresh });
+    }
+    let bg = if ready && hot(a, Act::UsageRefresh) { HOVER } else { SURF };
+    g.fill_rrect(btn, 8.0, bg.fade(ca));
+    g.text("Refresh", btn, &f.small, (if ready { T1 } else { T3 }).fade(ca), Align::Center);
 }
 
 fn page_stats(a: &App, ca: f32) {

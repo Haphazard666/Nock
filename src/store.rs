@@ -7,15 +7,49 @@
 use std::fs;
 use std::path::PathBuf;
 
+/// The folder that holds `Nock\` (Windows: %APPDATA%; Linux: the XDG data folder).
+/// The only place that reads APPDATA. Under `cargo test` it is always a scratch folder
+/// ([`test_root`]), so no test can read or change the real settings.
+pub fn appdata_root() -> PathBuf {
+    #[cfg(test)]
+    {
+        test_root()
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(windows)]
+        let base = std::env::var_os("APPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+        base.unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+/// Tests only: this test run's own data folder (one per process, under the temp folder).
+/// Panics if it would be the real one.
+#[cfg(test)]
+pub fn test_root() -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!("nock-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&root);
+        for var in ["APPDATA", "XDG_DATA_HOME"] {
+            if let Some(real) = std::env::var_os(var) {
+                assert!(PathBuf::from(&real) != root, "the test data folder is the real {var}");
+            }
+        }
+        root
+    })
+    .clone()
+}
+
 pub fn data_dir() -> PathBuf {
-    #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    let base = base.unwrap_or_else(|| PathBuf::from("."));
+    let base = appdata_root();
     let d = base.join("Nock");
+    #[cfg(test)]
+    assert!(d.starts_with(test_root()), "a test opened a data folder outside its scratch folder: {}", d.display());
     // Settings from earlier working names are carried over once.
     if !d.exists() {
         for old in ["Islet", "Notch"] {
@@ -105,6 +139,39 @@ pub struct Config {
     /// Usage percent where the display turns to a warning, and to critical.
     pub usage_warn: u8,
     pub usage_crit: u8,
+    /// Tabs whose button is hidden from the tab row, by key ("usage", "games", ...). Hiding
+    /// a tab never stops its feature. Kept in step with `radio` (the Radio spec's key).
+    pub tabs_hidden: Vec<String>,
+}
+
+/// Every tab key, in tab order (Usage last). `app::page_key` maps pages to these.
+pub const TAB_KEYS: [&str; 11] = ["media", "radio", "controls", "today", "stats", "clipboard", "shelf", "apps", "games", "power", "usage"];
+
+/// `tabs_hidden=usage,games` -> the known keys, in tab order, each once.
+pub fn parse_tabs_hidden(v: &str) -> Vec<String> {
+    let want: Vec<String> = v.split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+    TAB_KEYS.iter().filter(|k| want.iter().any(|w| w == *k)).map(|k| k.to_string()).collect()
+}
+
+/// `radio=0` (the Radio spec's key) and `tabs_hidden` say the same thing: the Radio tab is
+/// hidden if either says so, and both are written back in step.
+pub fn sync_radio_tab(cfg: &mut Config) {
+    let listed = cfg.tabs_hidden.iter().any(|k| k == "radio");
+    if !cfg.radio && !listed {
+        cfg.tabs_hidden = parse_tabs_hidden(&format!("{},radio", cfg.tabs_hidden.join(",")));
+    }
+    cfg.radio = !cfg.tabs_hidden.iter().any(|k| k == "radio");
+}
+
+/// Show or hide one tab's button: the list and `radio` change together. (Not
+/// `sync_radio_tab`: that would read the old `radio=0` as a wish to keep Radio hidden.)
+pub fn set_tab_hidden(cfg: &mut Config, key: &str, hidden: bool) {
+    let mut list: Vec<String> = cfg.tabs_hidden.iter().filter(|k| *k != key).cloned().collect();
+    if hidden {
+        list.push(key.to_string());
+    }
+    cfg.tabs_hidden = parse_tabs_hidden(&list.join(","));
+    cfg.radio = !cfg.tabs_hidden.iter().any(|k| k == "radio");
 }
 
 /// `usage_style` as written in config.ini.
@@ -188,18 +255,13 @@ usage_style=a
 # usage percent that shows as a warning, and as critical
 usage_warn=70
 usage_crit=90
+# tab buttons hidden from the panel (the feature keeps working): media, radio, controls, today, stats, clipboard, shelf, apps, games, power, usage
+tabs_hidden=usage
 ";
 
-pub fn load_config() -> Config {
-    let path = data_dir().join("config.ini");
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = fs::write(&path, DEFAULT_CONFIG);
-            DEFAULT_CONFIG.to_string()
-        }
-    };
-    let mut cfg = Config {
+/// Every setting at its default.
+fn cfg_defaults() -> Config {
+    Config {
         hover_expand: false,
         eq_animation: true,
         clock_24h: false,
@@ -235,7 +297,20 @@ pub fn load_config() -> Config {
         usage_style: 1,
         usage_warn: 70,
         usage_crit: 90,
+        tabs_hidden: vec!["usage".to_string()],
+    }
+}
+
+pub fn load_config() -> Config {
+    let path = data_dir().join("config.ini");
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = fs::write(&path, DEFAULT_CONFIG);
+            DEFAULT_CONFIG.to_string()
+        }
     };
+    let mut cfg = cfg_defaults();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') {
@@ -272,6 +347,7 @@ pub fn load_config() -> Config {
                 "usage_style" => cfg.usage_style = parse_usage_style(v),
                 "usage_warn" => cfg.usage_warn = v.trim().parse::<u8>().unwrap_or(70).min(100),
                 "usage_crit" => cfg.usage_crit = v.trim().parse::<u8>().unwrap_or(90).min(100),
+                "tabs_hidden" => cfg.tabs_hidden = parse_tabs_hidden(v),
                 "calendar_url" => cfg.calendar_url = v.trim().to_string(),
                 "eye_min" => cfg.eye_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
                 "clock_style" => cfg.clock_style = v.trim().parse::<u8>().unwrap_or(0).min(3),
@@ -288,9 +364,10 @@ pub fn load_config() -> Config {
             }
         }
     }
+    sync_radio_tab(&mut cfg);
     // A config file from an older version lacks the newer settings: write the
     // file back with every setting present (keeping the user's values).
-    let keys = ["hover_expand", "eq_animation", "clock_24h", "reserve_space", "top_bar", "buddy", "scenes", "scene_min", "stats", "clock_style", "water_min", "auto_break", "eye_min", "start_menu", "fs_hide", "auto_hide", "smart_hide", "auto_close", "smart", "calendar_url", "smart_sound", "monitor", "idle_glance", "idle_focus_bar", "idle_meeting_hours", "day_line", "day_start", "day_end", "idle_cycle", "state_dot", "peek", "radio", "usage_style", "usage_warn", "usage_crit"];
+    let keys = ["hover_expand", "eq_animation", "clock_24h", "reserve_space", "top_bar", "buddy", "scenes", "scene_min", "stats", "clock_style", "water_min", "auto_break", "eye_min", "start_menu", "fs_hide", "auto_hide", "smart_hide", "auto_close", "smart", "calendar_url", "smart_sound", "monitor", "idle_glance", "idle_focus_bar", "idle_meeting_hours", "day_line", "day_start", "day_end", "idle_cycle", "state_dot", "peek", "radio", "usage_style", "usage_warn", "usage_crit", "tabs_hidden"];
     let present = |k: &str| text.lines().any(|l| l.trim().split_once('=').map(|(a, _)| a.trim() == k).unwrap_or(false));
     if keys.iter().any(|k| !present(k)) {
         save_config(&cfg);
@@ -301,7 +378,7 @@ pub fn load_config() -> Config {
 pub fn save_config(c: &Config) {
     let b = |v: bool| if v { 1 } else { 0 };
     let text = format!(
-        "# Nock settings (1 = on, 0 = off)\nhover_expand={}\neq_animation={}\nclock_24h={}\nreserve_space={}\ntop_bar={}\n# buddy: 0 = off, 2 = cat, 5 = robot, 6 = ronin, 7 = courier, 8 = necromancer (1, 3 and 4 were retired and now give the robot)\nbuddy={}\n# fight scenes now and then (needs a buddy): 1 = on\nscenes={}\n# average minutes between scenes (1 to 60)\nscene_min={}\n# CPU and memory read-out on the top bar: 1 = on\nstats={}\n# top bar clock: 0 = digital, 1 = analog, 2 = binary, 3 = countdown to Friday\nclock_style={}\n# minutes between water reminders (0 = off)\nwater_min={}\n# after a focus session start a 5 minute break, then focus again: 1 = on\nauto_break={}\n# minutes between look-away reminders for your eyes (0 = off)\neye_min={}\n# a Start Menu shortcut so typing Nock in Windows search finds it: 1 = on\nstart_menu={}\n# hide the notch and bar while a full-screen app or game is in front: 1 = on\nfs_hide={}\n# keep the notch and bar hidden until the pointer touches the top edge: 1 = on\nauto_hide={}\n# fade the notch out while a window covers it, and back in when the window moves away: 1 = on\nsmart_hide={}\n# close the open panel when the pointer leaves it or another window comes to the front: 1 = on\nauto_close={}\n# smart notch hints (low battery, take a break after 90 min at the PC, link/code copied): 1 = on\nsmart={}\n# calendar link (Google: Settings > your calendar > Secret address in iCal format) for meeting hints; empty = off\ncalendar_url={}\n# a short chime with meeting, low battery and break hints: 1 = on\nsmart_sound={}\n# display for the notch and bar: 0 = primary, 2 = second display, and so on\nmonitor={}\n# extra beside the idle clock: 0 = off, 1 = tasks left, 2 = focus minutes today, 3 = CPU and RAM, 4 = next meeting\nidle_glance={}\n# progress line on the notch while a focus session runs: 1 = on\nidle_focus_bar={}\n# next meeting glance (idle_glance=4) shows meetings starting within this many hours (1 to 12)\nidle_meeting_hours={}\n# thin line along the bottom of the idle notch: how much of your workday has passed: 1 = on\nday_line={}\n# workday for the day line, in hours (0 to 24)\nday_start={}\nday_end={}\n# scroll up over the idle notch cycles time, date, tasks left and focus today: 1 = on\nidle_cycle={}\n# a state glyph on the notch: dot, ring (mic in use), amber square (battery low), arc (focus session): 1 = on\nstate_dot={}\n# now and then the buddy peeks over the bottom edge of the notch (robot and kitty): 1 = on\npeek={}\n# Radio tab (internet radio): 1 = shown, 0 = hidden\nradio={}\n# Claude plan usage on the top bar (read from your Claude Code sign-in): off, or style a, b, c or d\nusage_style={}\n# usage percent that shows as a warning, and as critical\nusage_warn={}\nusage_crit={}\n",
+        "# Nock settings (1 = on, 0 = off)\nhover_expand={}\neq_animation={}\nclock_24h={}\nreserve_space={}\ntop_bar={}\n# buddy: 0 = off, 2 = cat, 5 = robot, 6 = ronin, 7 = courier, 8 = necromancer (1, 3 and 4 were retired and now give the robot)\nbuddy={}\n# fight scenes now and then (needs a buddy): 1 = on\nscenes={}\n# average minutes between scenes (1 to 60)\nscene_min={}\n# CPU and memory read-out on the top bar: 1 = on\nstats={}\n# top bar clock: 0 = digital, 1 = analog, 2 = binary, 3 = countdown to Friday\nclock_style={}\n# minutes between water reminders (0 = off)\nwater_min={}\n# after a focus session start a 5 minute break, then focus again: 1 = on\nauto_break={}\n# minutes between look-away reminders for your eyes (0 = off)\neye_min={}\n# a Start Menu shortcut so typing Nock in Windows search finds it: 1 = on\nstart_menu={}\n# hide the notch and bar while a full-screen app or game is in front: 1 = on\nfs_hide={}\n# keep the notch and bar hidden until the pointer touches the top edge: 1 = on\nauto_hide={}\n# fade the notch out while a window covers it, and back in when the window moves away: 1 = on\nsmart_hide={}\n# close the open panel when the pointer leaves it or another window comes to the front: 1 = on\nauto_close={}\n# smart notch hints (low battery, take a break after 90 min at the PC, link/code copied): 1 = on\nsmart={}\n# calendar link (Google: Settings > your calendar > Secret address in iCal format) for meeting hints; empty = off\ncalendar_url={}\n# a short chime with meeting, low battery and break hints: 1 = on\nsmart_sound={}\n# display for the notch and bar: 0 = primary, 2 = second display, and so on\nmonitor={}\n# extra beside the idle clock: 0 = off, 1 = tasks left, 2 = focus minutes today, 3 = CPU and RAM, 4 = next meeting\nidle_glance={}\n# progress line on the notch while a focus session runs: 1 = on\nidle_focus_bar={}\n# next meeting glance (idle_glance=4) shows meetings starting within this many hours (1 to 12)\nidle_meeting_hours={}\n# thin line along the bottom of the idle notch: how much of your workday has passed: 1 = on\nday_line={}\n# workday for the day line, in hours (0 to 24)\nday_start={}\nday_end={}\n# scroll up over the idle notch cycles time, date, tasks left and focus today: 1 = on\nidle_cycle={}\n# a state glyph on the notch: dot, ring (mic in use), amber square (battery low), arc (focus session): 1 = on\nstate_dot={}\n# now and then the buddy peeks over the bottom edge of the notch (robot and kitty): 1 = on\npeek={}\n# Radio tab (internet radio): 1 = shown, 0 = hidden\nradio={}\n# Claude plan usage on the top bar (read from your Claude Code sign-in): off, or style a, b, c or d\nusage_style={}\n# usage percent that shows as a warning, and as critical\nusage_warn={}\nusage_crit={}\n# tab buttons hidden from the panel (the feature keeps working): media, radio, controls, today, stats, clipboard, shelf, apps, games, power, usage\ntabs_hidden={}\n",
         b(c.hover_expand),
         b(c.eq_animation),
         b(c.clock_24h),
@@ -336,7 +413,8 @@ pub fn save_config(c: &Config) {
         b(c.radio),
         usage_style_name(c.usage_style),
         c.usage_warn,
-        c.usage_crit
+        c.usage_crit,
+        c.tabs_hidden.join(",")
     );
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
@@ -850,5 +928,141 @@ mod usage_config_tests {
         for line in ["usage_style=a", "usage_warn=70", "usage_crit=90"] {
             assert!(DEFAULT_CONFIG.lines().any(|l| l == line), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod data_folder_tests {
+    use super::*;
+
+    #[test]
+    fn tests_never_get_the_real_data_folder() {
+        let d = data_dir();
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
+        for var in ["APPDATA", "XDG_DATA_HOME"] {
+            if let Some(real) = std::env::var_os(var) {
+                assert!(!d.starts_with(&real) || std::env::temp_dir().starts_with(&real), "{} is under the real {var}", d.display());
+            }
+        }
+        assert_eq!(config_path_for_test().parent(), Some(d.as_path()));
+    }
+
+    fn config_path_for_test() -> PathBuf {
+        data_dir().join("config.ini")
+    }
+
+    /// Every read of APPDATA must go through `appdata_root`, which tests redirect. A new
+    /// direct read anywhere else fails here instead of quietly touching the real settings.
+    #[test]
+    fn only_appdata_root_reads_appdata() {
+        let needles = [format!("var_os(\"{}\")", "APPDATA"), format!("var(\"{}\")", "APPDATA")];
+        let sources = [
+            ("app.rs", include_str!("app.rs")),
+            ("bar.rs", include_str!("bar.rs")),
+            ("buddy.rs", include_str!("buddy.rs")),
+            ("cal.rs", include_str!("cal.rs")),
+            ("cast.rs", include_str!("cast.rs")),
+            ("game.rs", include_str!("game.rs")),
+            ("games.rs", include_str!("games.rs")),
+            ("gfx.rs", include_str!("gfx.rs")),
+            ("gfx_linux.rs", include_str!("gfx_linux.rs")),
+            ("gfx_win.rs", include_str!("gfx_win.rs")),
+            ("json.rs", include_str!("json.rs")),
+            ("linux_main.rs", include_str!("linux_main.rs")),
+            ("linux_pop.rs", include_str!("linux_pop.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("media.rs", include_str!("media.rs")),
+            ("media_linux.rs", include_str!("media_linux.rs")),
+            ("pixdata.rs", include_str!("pixdata.rs")),
+            ("pop.rs", include_str!("pop.rs")),
+            ("radio.rs", include_str!("radio.rs")),
+            ("scene.rs", include_str!("scene.rs")),
+            ("shelf.rs", include_str!("shelf.rs")),
+            ("skins.rs", include_str!("skins.rs")),
+            ("store.rs", include_str!("store.rs")),
+            ("sys.rs", include_str!("sys.rs")),
+            ("sys_linux.rs", include_str!("sys_linux.rs")),
+            ("tuner.rs", include_str!("tuner.rs")),
+            ("ui.rs", include_str!("ui.rs")),
+            ("usage.rs", include_str!("usage.rs")),
+            ("win_main.rs", include_str!("win_main.rs")),
+        ];
+        for (name, src) in sources {
+            let n: usize = needles.iter().map(|p| src.matches(p.as_str()).count()).sum();
+            let allowed = if name == "store.rs" { 1 } else { 0 };
+            assert_eq!(n, allowed, "{name} reads APPDATA directly; use store::appdata_root()");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tab_config_tests {
+    use super::*;
+
+    fn cfg_from(text: &str) -> Config {
+        let path = data_dir().join("config.ini");
+        fs::write(&path, text).unwrap();
+        load_config()
+    }
+
+    #[test]
+    fn showing_or_hiding_a_tab_keeps_radio_in_step() {
+        let mut c = Config { tabs_hidden: vec!["radio".into(), "games".into()], radio: false, ..load_defaults_for_test() };
+        // Radio back on: the old radio=0 must not hide it again (found in the U3 live run)
+        set_tab_hidden(&mut c, "radio", false);
+        assert_eq!((c.tabs_hidden.clone(), c.radio), (vec!["games".to_string()], true));
+        set_tab_hidden(&mut c, "radio", true);
+        assert_eq!((c.tabs_hidden.clone(), c.radio), (vec!["radio".to_string(), "games".to_string()], false));
+        set_tab_hidden(&mut c, "usage", true);
+        set_tab_hidden(&mut c, "usage", true);
+        assert_eq!(c.tabs_hidden, ["radio", "games", "usage"], "no duplicates, tab order");
+        set_tab_hidden(&mut c, "games", false);
+        assert_eq!(c.tabs_hidden, ["radio", "usage"]);
+        assert!(!c.radio);
+    }
+
+    /// The defaults, without touching any file.
+    fn load_defaults_for_test() -> Config {
+        let mut c = Config { tabs_hidden: Vec::new(), ..cfg_defaults() };
+        c.tabs_hidden = vec!["usage".into()];
+        c
+    }
+
+    #[test]
+    fn tabs_hidden_parses_known_keys_in_tab_order() {
+        assert_eq!(parse_tabs_hidden("games, USAGE,usage,bogus,media"), ["media", "games", "usage"]);
+        assert_eq!(parse_tabs_hidden(""), Vec::<String>::new());
+    }
+
+    // one test for everything that writes the shared scratch config.ini, so they don't race
+    #[test]
+    fn tab_config_defaults_round_trip_and_radio_sync() {
+        // defaults: the ten tabs on, Usage off
+        let d = cfg_from(DEFAULT_CONFIG);
+        assert_eq!(d.tabs_hidden, ["usage"]);
+        assert!(d.radio);
+        // an older config without the key gets the default, and the key is written back
+        let old = cfg_from("radio=1\n");
+        assert_eq!(old.tabs_hidden, ["usage"]);
+        assert!(fs::read_to_string(data_dir().join("config.ini")).unwrap().lines().any(|l| l == "tabs_hidden=usage"));
+        // radio=0 (the Radio spec) hides the Radio tab through the list too
+        let r = cfg_from("radio=0\ntabs_hidden=usage\n");
+        assert_eq!(r.tabs_hidden, ["radio", "usage"]);
+        assert!(!r.radio);
+        // the list hides Radio: radio=0 is written back in step
+        let l = cfg_from("radio=1\ntabs_hidden=radio,games\n");
+        assert!(!l.radio);
+        let text = fs::read_to_string(data_dir().join("config.ini")).unwrap();
+        assert!(text.lines().any(|x| x == "radio=0") && text.lines().any(|x| x == "tabs_hidden=radio,games"), "{text}");
+        // round trip: save, load, same
+        let mut c = cfg_from(DEFAULT_CONFIG);
+        c.tabs_hidden = vec!["clipboard".into(), "power".into()];
+        sync_radio_tab(&mut c);
+        save_config(&c);
+        let back = load_config();
+        assert_eq!(back.tabs_hidden, ["clipboard", "power"]);
+        assert!(back.radio);
+        // leave the default behind for any other test
+        fs::write(data_dir().join("config.ini"), DEFAULT_CONFIG).unwrap();
     }
 }

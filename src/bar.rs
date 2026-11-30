@@ -395,14 +395,14 @@ impl App {
         }
 
         // Claude usage, left of CPU / RAM. It only takes the room right of the notch, so it
-        // never pushes another item off; when that room is short it is clipped (text ends in "...").
-        if let Some(v) = &usage_view {
-            let want = usage_width(g, v);
+        // never pushes another item off; when that room is short it uses a shorter form
+        // ("! 5h 93% · 20m", "! 5h 93%", "! 93%"), and below the shortest it is left out.
+        if let Some(full) = &usage_view {
             let room = x - USAGE_GAP - (w / 2.0 + NOTCH_CLEAR);
-            if room >= USAGE_MIN_W {
-                let cw = want.min(room);
+            if let Some(v) = crate::usage::fit(full, room, |v| usage_width(g, v)) {
+                let cw = usage_width(g, &v);
                 let r = Rect::new(x - USAGE_GAP - cw, item_y + 1.0, cw, item_h - 2.0);
-                draw_usage(g, v, r, bar.hot == Some(BarAct::Usage));
+                draw_usage(g, &v, r, bar.hot == Some(BarAct::Usage));
                 hits.push((r, BarAct::Usage));
                 x = r.x;
             }
@@ -509,8 +509,6 @@ impl App {
 const NOTCH_CLEAR: f32 = 170.0;
 /// Gap between the usage chip and the item to its right.
 const USAGE_GAP: f32 = 6.0;
-/// Narrower than this and the chip is left out rather than squeezed.
-const USAGE_MIN_W: f32 = 28.0;
 const CHIP_PAD: f32 = 8.0;
 const MINI_BAR_W: f32 = 36.0;
 const MINI_BAR_H: f32 = 6.0;
@@ -568,7 +566,7 @@ fn usage_width(g: &Gfx, v: &crate::usage::BarView) -> f32 {
     (inner + 2.0 * CHIP_PAD).ceil()
 }
 
-/// Paint the chip into `r` (clipped to it when `r` is narrower than the chip wants).
+/// Paint the chip into `r` (its natural width, from `usage_width`).
 fn draw_usage(g: &Gfx, v: &crate::usage::BarView, r: Rect, hot: bool) {
     use crate::usage::Shape;
     let (fg, chip) = usage_colors(v);

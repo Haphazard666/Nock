@@ -172,6 +172,10 @@ pub const RADIO_ROWS: usize = 4;
 const T_FSCROLL: usize = 27;
 /// Repeating, every `usage::POLL_MS` while `usage_style` isn't off: fetch the Claude plan usage.
 const T_USAGE: usize = 28;
+/// One-shot, 5 s after the Usage tab's Refresh was clicked: redraw it as clickable again.
+const T_UREFRESH: usize = 29;
+/// How long the Refresh button stays off after a click.
+const USAGE_REFRESH_LOCK_MS: u32 = 5000;
 /// Posted when the window loses mouse capture, so a Favorites drag can be cancelled
 /// outside the `WM_CAPTURECHANGED` call (which arrives inside `ReleaseCapture`).
 pub const WM_FAVLOST: u32 = 0x8000 + 16; // WM_APP + 16
@@ -208,12 +212,11 @@ pub enum Page {
     Usage,
 }
 
-/// Every page, in order. The Radio tab is left out when `radio=0`; the Usage page has no
-/// tab yet and is opened from the bar item (see `App::pages`).
+/// Every tab, in order (Usage last). Which ones have a button in the row is set in the
+/// tray's Tabs menu (`tabs_hidden`, see `App::pages`); a hidden tab still works.
 pub const PAGES: [Page; 11] = [
     Page::Media,
     Page::Radio,
-    Page::Usage,
     Page::Controls,
     Page::Tasks,
     Page::Stats,
@@ -222,11 +225,49 @@ pub const PAGES: [Page; 11] = [
     Page::Apps,
     Page::Game,
     Page::Power,
+    Page::Usage,
 ];
+
+/// A tab's key in config.ini (`tabs_hidden`), the same order as `store::TAB_KEYS`.
+pub fn page_key(p: Page) -> &'static str {
+    store::TAB_KEYS[PAGES.iter().position(|q| *q == p).unwrap_or(0)]
+}
+
+/// One line of the tray's Tabs menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabItem {
+    pub page: Page,
+    /// Its button is in the row.
+    pub shown: bool,
+    /// Can be clicked: not the last tab left, and not one there is no room for.
+    pub enabled: bool,
+}
+
+/// The Tabs menu for these shown tabs: every tab in order, which are on, which can change,
+/// and whether the row is full ("Hide a tab to add one"). Capacity is the real row width.
+pub fn tab_menu(shown: &[Page]) -> (Vec<TabItem>, bool) {
+    let items: Vec<TabItem> = PAGES
+        .iter()
+        .map(|&p| {
+            let on = shown.contains(&p);
+            let enabled = if on {
+                shown.len() > 1
+            } else {
+                let with: Vec<Page> = PAGES.iter().copied().filter(|q| *q == p || shown.contains(q)).collect();
+                crate::ui::tab_row_fits(&with)
+            };
+            TabItem { page: p, shown: on, enabled }
+        })
+        .collect();
+    let full = items.iter().any(|i| !i.shown && !i.enabled);
+    (items, full)
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Collapse,
+    /// Usage tab: fetch the usage now.
+    UsageRefresh,
     Pin,
     Tab(Page),
     Prev,
@@ -604,6 +645,8 @@ pub struct App {
     cpu_prev: (u64, u64),
     /// Claude plan usage: the last good snapshot and its staleness. The UI only reads it.
     pub usage: crate::usage::Usage,
+    /// When the Usage tab's Refresh was last clicked (it is off for 5 s after).
+    pub usage_click: Option<Instant>,
     pub seek_frac: Option<f32>,
     tracking: bool,
 
@@ -810,6 +853,7 @@ impl App {
             drag: None,
             stats: None,
             usage: Default::default(),
+            usage_click: None,
             cpu_prev: (0, 0),
             seek_frac: None,
             tracking: false,
@@ -1415,6 +1459,12 @@ impl App {
             }
             T_STATS => self.on_stats_tick(),
             T_USAGE => self.on_usage_tick(),
+            T_UREFRESH => {
+                self.kill_timer(T_UREFRESH);
+                if self.expanded && self.page == Page::Usage && self.anim_ms == 0 {
+                    self.render();
+                }
+            }
             T_FSCHK => {
                 self.kill_timer(T_FSCHK);
                 self.on_foreground();
@@ -1445,6 +1495,10 @@ impl App {
                     if self.pop_kind() == Some(crate::bar::BarAct::Usage) {
                         self.render_pop();
                     }
+                }
+                // the Usage tab's countdowns and "updated N min ago" too
+                if self.expanded && self.page == Page::Usage && self.anim_ms == 0 {
+                    self.render();
                 }
                 // a meeting entering or leaving the window changes the glance width
                 let gx = self.glance_extra_w();
@@ -1830,6 +1884,24 @@ impl App {
         }
     }
 
+    /// Tray Tabs menu: show or hide a tab's button. The last tab can't be hidden and a tab
+    /// can't be added when the row has no room (the menu greys those out too).
+    pub fn toggle_tab(&mut self, p: Page) {
+        let shown = self.pages();
+        let (items, _) = tab_menu(&shown);
+        let Some(item) = items.iter().find(|i| i.page == p) else { return };
+        if !item.enabled {
+            return;
+        }
+        store::set_tab_hidden(&mut self.cfg, page_key(p), item.shown);
+        store::save_config(&self.cfg);
+        // the highlight follows the row; a page whose tab was hidden stays open, unhighlighted
+        self.snap_tab();
+        if self.expanded && self.anim_ms == 0 {
+            self.render();
+        }
+    }
+
     /// The usage item was clicked: open the panel on the Usage tab.
     pub fn open_usage_page(&mut self) {
         self.close_pop();
@@ -1841,6 +1913,11 @@ impl App {
         if self.anim_ms == 0 {
             self.render();
         }
+    }
+
+    /// Can the Usage tab's Refresh be pressed (not within 5 s of the last press)?
+    pub fn usage_refresh_ready(&self) -> bool {
+        self.usage_click.is_none_or(|t| t.elapsed().as_millis() >= USAGE_REFRESH_LOCK_MS as u128)
     }
 
     fn on_usage_tick(&mut self) {
@@ -1872,6 +1949,9 @@ impl App {
         self.render_bar();
         if self.pop_kind() == Some(crate::bar::BarAct::Usage) {
             self.render_pop();
+        }
+        if self.expanded && self.page == Page::Usage && self.anim_ms == 0 {
+            self.render();
         }
         let line = match (failure, &self.usage.snap) {
             (None, Some(s)) => format!("ok {}", crate::usage::summary(s, now, crate::cal::now().1)),
@@ -2649,6 +2729,14 @@ impl App {
                 }
                 self.sync_timers();
             }
+            Act::UsageRefresh => {
+                if self.usage_refresh_ready() {
+                    self.usage_click = Some(Instant::now());
+                    self.usage_refresh();
+                    // draw the button again when it can be pressed again
+                    self.set_timer(T_UREFRESH, USAGE_REFRESH_LOCK_MS);
+                }
+            }
             Act::RadioSearchClear => {
                 self.rad.query.clear();
                 self.rad.searched.clear();
@@ -2706,17 +2794,13 @@ impl App {
 
     /// The tabs shown, in order (`radio=0` leaves out the Radio tab).
     pub fn pages(&self) -> Vec<Page> {
-        PAGES
-            .iter()
-            .copied()
-            .filter(|p| match p {
-                Page::Radio => self.cfg.radio,
-                // The tab row is full (10 tabs at the 2 px minimum gap): the Usage page is
-                // opened from the bar item only, until the PM decides where its tab goes.
-                Page::Usage => false,
-                _ => true,
-            })
-            .collect()
+        let shown: Vec<Page> = PAGES.iter().copied().filter(|p| !self.cfg.tabs_hidden.iter().any(|k| k == page_key(*p))).collect();
+        // a hand-edited config.ini that hides every tab still gets one
+        if shown.is_empty() {
+            vec![Page::Media]
+        } else {
+            shown
+        }
     }
 
     /// The Radio tab came into view: load the favorites once, and the Top list for the
@@ -4407,6 +4491,66 @@ mod radio_tests {
     }
 
     #[test]
+    fn tab_picker_defaults_and_capacity() {
+        // the default row: the ten tabs without Usage. It is full, so Usage is greyed out.
+        let def: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Usage).collect();
+        let (items, full) = tab_menu(&def);
+        assert!(full, "the default row is full");
+        assert_eq!(items.len(), 11);
+        assert_eq!(items.last().map(|i| i.page), Some(Page::Usage), "Usage is last");
+        let usage = items.iter().find(|i| i.page == Page::Usage).unwrap();
+        assert_eq!((usage.shown, usage.enabled), (false, false));
+        assert!(items.iter().filter(|i| i.shown).all(|i| i.enabled), "every shown tab can be hidden");
+        // hide Games: now there is room for Usage
+        let less: Vec<Page> = def.iter().copied().filter(|p| *p != Page::Game).collect();
+        let (items, full) = tab_menu(&less);
+        assert!(!full);
+        assert!(items.iter().find(|i| i.page == Page::Usage).unwrap().enabled);
+        // ...and once Usage is in, the row is full again and Games is greyed out
+        let with: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Game).collect();
+        let (items, full) = tab_menu(&with);
+        assert!(full);
+        assert!(!items.iter().find(|i| i.page == Page::Game).unwrap().enabled);
+    }
+
+    #[test]
+    fn the_last_tab_cannot_be_hidden() {
+        let (items, full) = tab_menu(&[Page::Media]);
+        assert!(!full);
+        for i in &items {
+            assert_eq!(i.enabled, i.page != Page::Media, "{:?}", i.page);
+        }
+    }
+
+    #[test]
+    fn the_picker_never_allows_an_overflowing_row() {
+        // every set of tabs (2^11): if it fits, each tab the menu lets you add still fits
+        for mask in 1u32..(1 << PAGES.len()) {
+            let shown: Vec<Page> = PAGES.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, p)| *p).collect();
+            if !crate::ui::tab_row_fits(&shown) {
+                continue;
+            }
+            let (items, _) = tab_menu(&shown);
+            for it in items.iter().filter(|i| !i.shown && i.enabled) {
+                let with: Vec<Page> = PAGES.iter().copied().filter(|p| *p == it.page || shown.contains(p)).collect();
+                let rects = crate::ui::tab_rects(&with);
+                let last = rects.last().unwrap();
+                assert!(rects[0].x >= 46.0 - 0.01 && last.x + last.w <= EXP_W - 46.0 + 0.01, "{with:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn page_keys_match_the_config_keys() {
+        for (i, p) in PAGES.iter().enumerate() {
+            assert_eq!(page_key(*p), store::TAB_KEYS[i]);
+        }
+        assert_eq!(page_key(Page::Usage), "usage");
+        assert_eq!(page_key(Page::Tasks), "today");
+        assert_eq!(page_key(Page::Game), "games");
+    }
+
+    #[test]
     fn all_tabs_fit_the_tab_row() {
         // every tab that can be in the row (the Usage page has none, see `App::pages`)
         let row: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Usage).collect();
@@ -4450,6 +4594,7 @@ mod radio_tests {
             ("radio resume", T_RNET),
             ("favorites auto-scroll", T_FSCROLL),
             ("usage", T_USAGE),
+            ("usage refresh", T_UREFRESH),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {
@@ -5254,10 +5399,9 @@ mod preview {
     }
 
     /// The Claude usage item in every style and state (debug fixtures), the item hovered and
-    /// squeezed, its tooltip, and the Usage tab. Debug build only (the fixtures).
-    /// Point APPDATA at a scratch folder: `App::new` loads config.ini and writes missing keys
-    /// back, which would change your real settings file.
-    /// APPDATA=<scratch> PREVIEW_DIR=... cargo test preview::render_usage -- --ignored
+    /// squeezed, its tooltip, and the Usage tab. Debug build only (the fixtures). Tests use
+    /// their own scratch data folder (`store::test_root`), never the real settings.
+    /// PREVIEW_DIR=... cargo test preview::render_usage -- --ignored
     #[test]
     #[ignore]
     fn render_usage() {
@@ -5328,7 +5472,7 @@ mod preview {
         // out; the other items never move
         a.cfg.usage_style = 1;
         a.usage = crate::usage::fixture("crit", now).unwrap();
-        for width in [1440.0f32, 1366.0, 1280.0] {
+        for width in [1600.0f32, 1520.0, 1440.0, 1400.0, 1366.0, 1280.0] {
             a.mon.right = (width * scale) as i32;
             new_bar(&mut a);
             a.render_bar();
@@ -5354,19 +5498,33 @@ mod preview {
             save(&format!("tooltip_{state}"), 0, (300.0 * scale) as i32, h, stride, &buf);
         }
 
-        // the Usage tab placeholder
+        // the Usage tab in each state
         a.expanded = true;
         a.sw = Spring::new(EXP_W);
         a.sh = Spring::new(EXP_H);
         a.page = Page::Usage;
         a.snap_tab();
         let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+        for state in ["normal", "close", "crit", "stale", "notstarted", "nodata"] {
+            a.usage = crate::usage::fixture(state, now).unwrap();
+            a.gfx.begin(pw, ph).unwrap();
+            let mut hits = Vec::new();
+            crate::ui::draw(&a, EXP_W, EXP_H, &mut hits);
+            let _ = a.gfx.end();
+            let (bw, _bh, buf) = a.gfx.snapshot();
+            save(&format!("panel_usage_tab_{state}"), 0, pw, ph, bw, &buf);
+        }
+        // with its own button: Games hidden to make room, Usage ticked
+        a.cfg.tabs_hidden = vec!["games".into()];
+        a.usage = crate::usage::fixture("normal", now).unwrap();
+        a.snap_tab();
         a.gfx.begin(pw, ph).unwrap();
         let mut hits = Vec::new();
         crate::ui::draw(&a, EXP_W, EXP_H, &mut hits);
         let _ = a.gfx.end();
         let (bw, _bh, buf) = a.gfx.snapshot();
-        save("panel_usage_tab", 0, pw, ph, bw, &buf);
+        save("panel_usage_tab_with_its_tab", 0, pw, ph, bw, &buf);
+        a.cfg.tabs_hidden = vec!["usage".into()];
     }
 }
 
