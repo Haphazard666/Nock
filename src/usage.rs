@@ -567,6 +567,9 @@ pub struct BarView {
     /// " ?" when stale, else "".
     pub suffix: String,
     pub shape: Shape,
+    /// Shorter text-only forms, longest first, tried in turn when the full item doesn't fit
+    /// ("! 5h 93% · 20m", "! 5h 93%", "! 93%"). Prefix and suffix included.
+    pub shorter: Vec<String>,
 }
 
 impl BarView {
@@ -574,6 +577,18 @@ impl BarView {
     pub fn label(&self) -> String {
         format!("{}{}{}", self.prefix, self.text, self.suffix)
     }
+
+    /// The `i`th shorter form as a text-only view of its own.
+    fn short_form(&self, i: usize) -> Option<BarView> {
+        let text = self.shorter.get(i)?.clone();
+        Some(BarView { prefix: String::new(), text, suffix: String::new(), shape: Shape::Text, shorter: Vec::new(), ..self.clone() })
+    }
+}
+
+/// The first form of `v` (itself, then each shorter form) whose `width` fits `room`;
+/// None when even the shortest doesn't, and the item is left out.
+pub fn fit(v: &BarView, room: f32, width: impl Fn(&BarView) -> f32) -> Option<BarView> {
+    std::iter::once(v.clone()).chain((0..v.shorter.len()).filter_map(|i| v.short_form(i))).find(|f| width(f) <= room)
 }
 
 /// The bar item for `style` (0 off, 1 to 4 = a to d), or None when nothing is shown:
@@ -586,33 +601,74 @@ pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<Ba
     let suffix = if stale { " ?".to_string() } else { String::new() };
     let Some(s) = u.snap.as_ref().filter(|s| !s.limits.is_empty()) else {
         // nothing to show yet; after a failure say so (except in "only when close")
-        return (u.error.is_some() && style != 4).then(|| BarView { level: Level::Normal, stale: true, prefix: String::new(), text: "Usage".into(), suffix: " ?".into(), shape: Shape::Text });
+        return (u.error.is_some() && style != 4).then(|| BarView { level: Level::Normal, stale: true, prefix: String::new(), text: "Usage".into(), suffix: " ?".into(), shape: Shape::Text, shorter: Vec::new() });
     };
     let top = top_limit(s)?;
     let lv = level(top.percent, warn, crit);
-    let pct = |l: &Limit| format!("{} {:.0}%", short_name(l), l.percent.max(0.0));
-    let view = |prefix: &str, text: String, shape: Shape| Some(BarView { level: lv, stale, prefix: prefix.into(), text, suffix: suffix.clone(), shape });
+    let pct_only = |l: &Limit| format!("{:.0}%", l.percent.max(0.0));
+    let pct = |l: &Limit| format!("{} {}", short_name(l), pct_only(l));
+    // the time part, long and short: "resets in 20m" / "20m"; "not started" has no short form
+    let (when_long, when_short) = match top.resets_at {
+        Some(r) if r > now => (reset_text(top, now), Some(countdown(r, now))),
+        _ => (reset_text(top, now), None),
+    };
+    let prefix = match lv {
+        Level::Crit => "! ",
+        Level::Close => "▲ ",
+        Level::Normal => "",
+    };
+    // shorter forms, each with the prefix and the stale suffix
+    let forms = |parts: Vec<String>| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in parts {
+            let f = format!("{prefix}{p}{suffix}");
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+        out
+    };
+    // warning forms for the highest limit: "5h 93% · 20m", "5h 93%", "93%"
+    let warn_forms = |with_time: bool| {
+        let mut v = Vec::new();
+        if with_time {
+            if let Some(w) = &when_short {
+                v.push(format!("{} · {w}", pct(top)));
+            }
+        }
+        v.push(pct(top));
+        v.push(pct_only(top));
+        forms(v)
+    };
+    let view = |text: String, shape: Shape, shorter: Vec<String>| Some(BarView { level: lv, stale, prefix: prefix.into(), text, suffix: suffix.clone(), shape, shorter });
 
     // critical: one loud chip in every style
     if lv == Level::Crit {
-        return view("! ", format!("{} · {}", pct(top), reset_text(top, now)), Shape::Text);
+        return view(format!("{} · {when_long}", pct(top)), Shape::Text, warn_forms(true));
     }
-    let prefix = if lv == Level::Close { "▲ " } else { "" };
     let pair = main_pair(s);
-    match style {
-        1 => {
-            let mut parts: Vec<String> = pair.iter().map(|l| pct(l)).collect();
-            if lv == Level::Close && !pair.iter().any(|l| std::ptr::eq(*l, top)) {
-                parts.push(pct(top));
-            }
-            view(prefix, parts.join(" · "), Shape::Text)
+    let pair_text = || {
+        let mut parts: Vec<String> = pair.iter().map(|l| pct(l)).collect();
+        if lv == Level::Close && !pair.iter().any(|l| std::ptr::eq(*l, top)) {
+            parts.push(pct(top));
         }
+        parts.join(" · ")
+    };
+    // normal: "5h 29%" then "29%" (the first of the pair)
+    let normal_forms = |first: &Limit| forms(vec![pct(first), pct_only(first)]);
+    match style {
+        1 if lv == Level::Close => view(pair_text(), Shape::Text, warn_forms(false)),
+        1 => view(pair_text(), Shape::Text, normal_forms(pair[0])),
         2 => {
             let bars = pair.iter().map(|l| (short_name(l), (l.percent / 100.0).clamp(0.0, 1.0), level(l.percent, warn, crit) != Level::Normal)).collect();
-            view(prefix, String::new(), Shape::Bars(bars))
+            // too narrow for the bars: the text forms of style a
+            let mut shorter = forms(vec![pair_text()]);
+            shorter.extend(if lv == Level::Close { warn_forms(false) } else { normal_forms(pair[0]) });
+            shorter.dedup();
+            view(String::new(), Shape::Bars(bars), shorter)
         }
-        3 => view(prefix, pct(top), Shape::Ring((top.percent / 100.0).clamp(0.0, 1.0))),
-        _ => (lv == Level::Close).then(|| BarView { level: lv, stale, prefix: prefix.into(), text: format!("{} · {}", pct(top), reset_text(top, now)), suffix: suffix.clone(), shape: Shape::Text }),
+        3 => view(pct(top), Shape::Ring((top.percent / 100.0).clamp(0.0, 1.0)), forms(vec![pct(top), pct_only(top)])),
+        _ => (lv == Level::Close).then(|| BarView { level: lv, stale, prefix: prefix.into(), text: format!("{} · {when_long}", pct(top)), suffix: suffix.clone(), shape: Shape::Text, shorter: warn_forms(true) }),
     }
 }
 
@@ -636,6 +692,98 @@ pub fn stale_text(r: StaleReason) -> &'static str {
         StaleReason::Server => "Server error: trying again later",
         StaleReason::Rejected => "Claude refused the request",
         StaleReason::Old => "Not updated for over 10 minutes",
+    }
+}
+
+// ------------------------------------------------------------ tab view
+//
+// The Usage tab, worked out from `Usage` alone so it can be unit tested. `ui.rs` paints it.
+
+/// One meter on the Usage tab: one `limits[]` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meter {
+    /// "5-hour session", "Weekly, all models", "Weekly, Fable".
+    pub name: String,
+    /// "29%", "▲ 74%", "! 93%".
+    pub pct: String,
+    /// Bar fill, 0 to 1.
+    pub frac: f32,
+    pub level: Level,
+    /// Where an even pace would be now (0 to 1); None without a reset time.
+    pub tick: Option<f32>,
+    /// "resets in 2d 23h · Thu 14:00", "not started" or "resetting...".
+    pub reset: String,
+    /// Only under the all-models weekly meter: "at this pace you end the week at ~73%".
+    pub forecast: Option<String>,
+}
+
+/// The tab's name for a limit.
+pub fn meter_name(l: &Limit) -> String {
+    match l.kind.as_str() {
+        "session" | "five_hour" => "5-hour session".into(),
+        "weekly_all" | "seven_day" => "Weekly, all models".into(),
+        _ if l.group == "weekly" || l.kind.starts_with("weekly") || l.kind.starts_with("seven_day") => format!("Weekly, {}", l.name),
+        _ => l.name.clone(),
+    }
+}
+
+/// The forecast line, for the all-models weekly limit only, and only once it has a reset
+/// time and enough of the week has gone to say anything.
+pub fn forecast_line(l: &Limit, now: i64) -> Option<String> {
+    if !matches!(l.kind.as_str(), "weekly_all" | "seven_day") || l.resets_at.is_none() {
+        return None;
+    }
+    forecast(l, now).map(|f| format!("at this pace you end the week at ~{f:.0}%"))
+}
+
+/// Every limit as a meter, in server order. `offset` = local - UTC, seconds.
+pub fn meters(s: &UsageSnapshot, warn: u8, crit: u8, now: i64, offset: i64) -> Vec<Meter> {
+    s.limits
+        .iter()
+        .map(|l| {
+            let lv = level(l.percent, warn, crit);
+            let mark = match lv {
+                Level::Crit => "! ",
+                Level::Close => "▲ ",
+                Level::Normal => "",
+            };
+            let reset = match l.resets_at {
+                None => "not started".to_string(),
+                Some(r) if r <= now => "resetting...".to_string(),
+                Some(r) => format!("resets in {} · {}", countdown(r, now), local_day_time(r, offset)),
+            };
+            Meter {
+                name: meter_name(l),
+                pct: format!("{mark}{:.0}%", l.percent.max(0.0)),
+                frac: (l.percent / 100.0).clamp(0.0, 1.0),
+                level: lv,
+                tick: l.resets_at.and_then(|_| elapsed_frac(l, now)),
+                reset,
+                forecast: forecast_line(l, now),
+            }
+        })
+        .collect()
+}
+
+/// The Usage tab's one-line hint for a stale reason.
+pub fn stale_hint(r: StaleReason, fetched_at: Option<i64>, now: i64) -> String {
+    match r {
+        StaleReason::Expired | StaleReason::Missing => "Run Claude Code once to refresh the sign-in".into(),
+        StaleReason::Network => "No connection".into(),
+        StaleReason::RateLimited | StaleReason::Server => "Claude's server is busy, retrying".into(),
+        StaleReason::Rejected => "Claude refused the request".into(),
+        StaleReason::Old => match fetched_at {
+            Some(t) => format!("Last update {} min ago", ((now - t).max(0)) / 60),
+            None => "Not updated yet".into(),
+        },
+    }
+}
+
+/// The tab header: "Claude · Max 5x" (or "Claude" without a plan).
+pub fn tab_title(s: Option<&UsageSnapshot>) -> String {
+    match s.and_then(|s| s.plan.as_deref()) {
+        Some(p) => format!("Claude · {p}"),
+        None => "Claude".into(),
     }
 }
 
@@ -1090,5 +1238,127 @@ mod tests {
         assert_eq!(lv("scoped"), Some((Level::Close, false)));
         assert_eq!(lv("nodata"), Some((Level::Normal, true)));
         assert!(fixture("nope", AT).is_none());
+    }
+
+    // ------------------------------------------------- shortening (U3 C1)
+
+    fn steps(v: &BarView) -> Vec<String> {
+        std::iter::once(v.label()).chain(v.shorter.iter().cloned()).collect()
+    }
+
+    #[test]
+    fn critical_shortens_step_by_step() {
+        let v = bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT).unwrap();
+        assert_eq!(steps(&v), ["! 5h 93% · resets in 20m", "! 5h 93% · 20m", "! 5h 93%", "! 93%"]);
+        // the same in every style
+        for style in 2..=4 {
+            assert_eq!(steps(&bar_view(&std3(93.0, 41.0, 4.0), style, 70, 90, AT).unwrap()), steps(&v), "style {style}");
+        }
+        // no reset time: no time step
+        let n = usage(vec![lim("weekly_all", "Weekly", 95.0, None)]);
+        assert_eq!(steps(&bar_view(&n, 1, 70, 90, AT).unwrap()), ["! Wk 95% · not started", "! Wk 95%", "! 95%"]);
+    }
+
+    #[test]
+    fn close_and_normal_shorten_step_by_step() {
+        assert_eq!(steps(&bar_view(&std3(74.0, 41.0, 4.0), 1, 70, 90, AT).unwrap()), ["▲ 5h 74% · Wk 41%", "▲ 5h 74%", "▲ 74%"]);
+        assert_eq!(steps(&bar_view(&std3(29.0, 41.0, 4.0), 1, 70, 90, AT).unwrap()), ["5h 29% · Wk 41%", "5h 29%", "29%"]);
+        // style d (close): with its countdown first
+        assert_eq!(steps(&bar_view(&std3(74.0, 41.0, 4.0), 4, 70, 90, AT).unwrap()), ["▲ 5h 74% · resets in 20m", "▲ 5h 74% · 20m", "▲ 5h 74%", "▲ 74%"]);
+        // bars and ring fall back to text
+        let b = bar_view(&std3(29.0, 41.0, 4.0), 2, 70, 90, AT).unwrap();
+        assert_eq!(b.shorter, ["5h 29% · Wk 41%", "5h 29%", "29%"]);
+        let c = bar_view(&std3(29.0, 41.0, 4.0), 3, 70, 90, AT).unwrap();
+        assert_eq!(c.shorter, ["Wk 41%", "41%"]);
+        // stale keeps its " ?" on every step
+        let mut s = std3(93.0, 41.0, 4.0);
+        s.error = Some(StaleReason::Network);
+        assert_eq!(steps(&bar_view(&s, 1, 70, 90, AT).unwrap()), ["! 5h 93% · resets in 20m ?", "! 5h 93% · 20m ?", "! 5h 93% ?", "! 93% ?"]);
+    }
+
+    #[test]
+    fn fit_picks_the_longest_form_that_fits() {
+        // a fake width: 7 px a character plus 16 px of padding
+        let w = |v: &BarView| v.label().chars().count() as f32 * 7.0 + 16.0;
+        let v = bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT).unwrap();
+        let pick = |room: f32| fit(&v, room, w).map(|f| f.label());
+        assert_eq!(pick(1000.0).as_deref(), Some("! 5h 93% · resets in 20m"));
+        assert_eq!(pick(w(&v) - 1.0).as_deref(), Some("! 5h 93% · 20m"));
+        assert_eq!(pick(14.0 * 7.0 + 16.0).as_deref(), Some("! 5h 93% · 20m"));
+        assert_eq!(pick(14.0 * 7.0 + 15.0).as_deref(), Some("! 5h 93%"));
+        assert_eq!(pick(5.0 * 7.0 + 16.0).as_deref(), Some("! 93%"));
+        assert_eq!(pick(5.0 * 7.0 + 15.0), None, "below the smallest form it is hidden");
+        // a shortened form is plain text, keeps the level and stale flag
+        let f = fit(&v, 60.0, w).unwrap();
+        assert_eq!((f.shape, f.level, f.stale), (Shape::Text, Level::Crit, false));
+    }
+
+    // ------------------------------------------------------ tab view (U3 A)
+
+    #[test]
+    fn meters_in_server_order_with_states() {
+        let u = std3(74.0, 41.0, 93.0);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, 2 * 3600);
+        let got: Vec<(&str, &str, Level)> = m.iter().map(|m| (m.name.as_str(), m.pct.as_str(), m.level)).collect();
+        assert_eq!(got, [("5-hour session", "▲ 74%", Level::Close), ("Weekly, all models", "41%", Level::Normal), ("Weekly, Fable", "! 93%", Level::Crit)]);
+        assert_eq!(m[0].frac, 0.74);
+        // 5-hour window with 20 min left: 3/4... of the way through
+        assert!((m[0].tick.unwrap() - (1.0 - 1200.0 / 18000.0)).abs() < 1e-4);
+        assert!(m[0].reset.starts_with("resets in 20m · "), "{}", m[0].reset);
+        // weekly with 3 days left of 7
+        assert!((m[1].tick.unwrap() - 4.0 / 7.0).abs() < 1e-4);
+        assert!(m[1].reset.starts_with("resets in 3d 0h · "), "{}", m[1].reset);
+    }
+
+    #[test]
+    fn meter_without_a_reset_time() {
+        let u = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 41.0, None)]);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, 0);
+        for x in &m {
+            assert_eq!(x.reset, "not started");
+            assert_eq!(x.tick, None, "no pace tick without a reset time");
+            assert_eq!(x.forecast, None, "no forecast without a reset time");
+        }
+        // a reset already passed
+        let p = usage(vec![lim("session", "5-hour", 50.0, Some(-1))]);
+        assert_eq!(meters(p.snap.as_ref().unwrap(), 70, 90, AT, 0)[0].reset, "resetting...");
+    }
+
+    #[test]
+    fn forecast_only_under_the_weekly_all_models_meter() {
+        let u = std3(29.0, 42.0, 4.0);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, 0);
+        assert_eq!(m[0].forecast, None, "not for the 5-hour window");
+        assert_eq!(m[2].forecast, None, "not for a single model");
+        // 4 of 7 days gone at 42%: 73.5% -> "~74%" (rounded)
+        assert_eq!(m[1].forecast.as_deref(), Some("at this pace you end the week at ~74%"));
+        // too early in the week: no forecast
+        let early = usage(vec![lim("weekly_all", "Weekly", 3.0, Some(7 * 86400 - 600))]);
+        assert_eq!(meters(early.snap.as_ref().unwrap(), 70, 90, AT, 0)[0].forecast, None);
+    }
+
+    #[test]
+    fn stale_hint_per_reason() {
+        let h = |r| stale_hint(r, Some(AT - 25 * 60), AT);
+        assert_eq!(h(StaleReason::Expired), "Run Claude Code once to refresh the sign-in");
+        assert_eq!(h(StaleReason::Missing), "Run Claude Code once to refresh the sign-in");
+        assert_eq!(h(StaleReason::Network), "No connection");
+        assert_eq!(h(StaleReason::RateLimited), "Claude's server is busy, retrying");
+        assert_eq!(h(StaleReason::Server), "Claude's server is busy, retrying");
+        assert_eq!(h(StaleReason::Rejected), "Claude refused the request");
+        assert_eq!(h(StaleReason::Old), "Last update 25 min ago");
+        assert_eq!(stale_hint(StaleReason::Old, None, AT), "Not updated yet");
+    }
+
+    #[test]
+    fn tab_titles_and_names() {
+        let mut u = std3(1.0, 1.0, 1.0);
+        assert_eq!(tab_title(u.snap.as_ref()), "Claude");
+        u.snap.as_mut().unwrap().plan = Some("Max 5x".into());
+        assert_eq!(tab_title(u.snap.as_ref()), "Claude · Max 5x");
+        assert_eq!(tab_title(None), "Claude");
+        assert_eq!(meter_name(&lim("something_new", "Odd", 1.0, None)), "Weekly, Odd", "unknown weekly-group kinds");
+        let other = Limit { group: "monthly".into(), ..lim("monthly_x", "Monthly", 1.0, None) };
+        assert_eq!(meter_name(&other), "Monthly");
     }
 }

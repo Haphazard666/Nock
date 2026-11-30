@@ -393,6 +393,9 @@ fn remove_tray(hwnd: HWND) {
     }
 }
 
+/// Tray command ids of the Tabs menu: one per tab, in `app::PAGES` order.
+const TRAY_TAB_FIRST: usize = 110;
+
 fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
     let ev = (lp.0 & 0xffff) as u32;
     if ev != WM_RBUTTONUP && ev != WM_CONTEXTMENU {
@@ -459,6 +462,26 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Idle glance"));
         }
         if let Ok(sub) = CreatePopupMenu() {
+            // one checkbox per tab, in tab order; the last tab can't be unticked, and a tab
+            // there is no room for is greyed out
+            let (items, full) = app::tab_menu(&a.pages());
+            for (i, it) in items.iter().enumerate() {
+                let mut flags = MF_STRING | if it.shown { MF_CHECKED } else { MF_UNCHECKED };
+                if !it.enabled {
+                    flags |= MF_GRAYED;
+                }
+                let label = HSTRING::from(crate::ui::tab_menu_label(it.page));
+                let _ = AppendMenuW(sub, flags, TRAY_TAB_FIRST + i, &label);
+            }
+            if full {
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, w!("Hide a tab to add one"));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Tabs"));
+        }
+        if let Ok(sub) = CreatePopupMenu() {
+            let _ = AppendMenuW(sub, MF_STRING, 106, w!("Open usage"));
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
             // radio items: one of them is always the current style
             let cur = a.cfg.usage_style;
             let mark = |id: u8| if cur == id { MF_CHECKED } else { MF_UNCHECKED };
@@ -592,6 +615,10 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             20..=29 => a.set_buddy((cmd.0 - 20) as u8),
             90..=94 => a.set_idle_glance((cmd.0 - 90) as u8),
             101..=105 => a.set_usage_style((cmd.0 - 101) as u8),
+            106 => a.open_usage_page(),
+            n if (TRAY_TAB_FIRST as i32..TRAY_TAB_FIRST as i32 + app::PAGES.len() as i32).contains(&n) => {
+                a.toggle_tab(app::PAGES[(n - TRAY_TAB_FIRST as i32) as usize]);
+            }
             95 => a.toggle_idle_focus_bar(),
             96 => a.toggle_day_line(),
             97 => a.toggle_idle_cycle(),
