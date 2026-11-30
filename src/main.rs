@@ -31,6 +31,11 @@ mod sys;
 mod tuner;
 #[cfg(windows)]
 mod ui;
+// Claude plan usage: the data behind the usage bar item and tab.
+#[cfg(windows)]
+mod json;
+#[cfg(windows)]
+mod usage;
 #[cfg(not(windows))]
 #[path = "sys_linux.rs"]
 mod sys;
