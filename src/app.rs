@@ -1954,7 +1954,7 @@ impl App {
             self.render();
         }
         let line = match (failure, &self.usage.snap) {
-            (None, Some(s)) => format!("ok {}", crate::usage::summary(s, now, crate::cal::now().1)),
+            (None, Some(s)) => format!("ok {}", crate::usage::summary(s, now, crate::usage::local_offset_at)),
             (Some(e), snap) => format!(
                 "fail reason={} status={} retry_after={} detail={:?} back_off_s={} kept_data={}",
                 e.reason.label(),
@@ -5396,6 +5396,87 @@ mod preview {
         buddy_shot("buddy_courier_say", 7, 1, 4, 1.0, Some("Delivery's late. Again."));
         buddy_shot("buddy_necro_say", 8, 1, 4, 1.0, Some("Death is a pause."));
         std::fs::write(format!("{dir}/coords.json"), format!("{{\n  \"bar\": {{ {} }},\n  \"tabs\": {{ {} }}\n}}", hits.join(", "), tabs.join(", "))).unwrap();
+    }
+
+    /// U4: the light theme (chip in every state and style, tooltip) and the product split.
+    /// PREVIEW_DIR=... cargo test preview::render_usage_u4 -- --ignored
+    #[test]
+    #[ignore]
+    fn render_usage_u4() {
+        use crate::bar::{Bar, BarAct, BAR_H};
+        use crate::pop::Pop;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
+        let scale = 2.0f32;
+        let save = |name: &str, x0: i32, w: i32, h: i32, stride: i32, buf: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(w as u32).to_le_bytes());
+            out.extend_from_slice(&(h as u32).to_le_bytes());
+            for y in 0..h {
+                let row = ((y * stride + x0) * 4) as usize;
+                out.extend_from_slice(&buf[row..row + (w * 4) as usize]);
+            }
+            std::fs::write(format!("{dir}/{name}.raw"), out).unwrap();
+        };
+        let mut a = App::new(HWND::default(), scale).expect("app");
+        a.mon = RECT { left: 0, top: 0, right: (1920.0 * scale) as i32, bottom: (1080.0 * scale) as i32 };
+        a.cfg.top_bar = true;
+        a.hidden = false;
+        a.has_volume = true;
+        a.radios.wifi = Some(true);
+        a.radios.bluetooth = Some(true);
+        a.stats = Some((6, 49));
+        a.bar = Bar::new(HWND::default(), a.mon.right, scale);
+        {
+            let b = a.bar.as_mut().unwrap();
+            b.app_name = "Visual Studio Code".into();
+            b.battery = Some((89, false));
+            b.light = true;
+        }
+        let bar_h = (BAR_H * scale).round() as i32;
+        let crop_w = (760.0 * scale) as i32;
+        let now = crate::usage::now_utc();
+        for (sname, style) in [("a_text", 1u8), ("b_bars", 2), ("c_ring", 3)] {
+            for state in ["normal", "close", "crit", "stale"] {
+                a.cfg.usage_style = style;
+                a.usage = crate::usage::fixture(state, now).unwrap();
+                a.render_bar();
+                let (bw, _bh, buf) = a.bar.as_ref().unwrap().snapshot();
+                save(&format!("light_bar_{sname}_{state}"), a.mon.right - crop_w, crop_w, bar_h, bw, &buf);
+            }
+        }
+        // tooltip, light
+        a.cfg.usage_style = 1;
+        a.pop = Pop::new(HWND::default(), scale);
+        for state in ["normal", "close", "stale"] {
+            a.usage = crate::usage::fixture(state, now).unwrap();
+            {
+                let p = a.pop.as_mut().unwrap();
+                p.kind = Some(BarAct::Usage);
+                p.tip = true;
+            }
+            a.render_pop();
+            let (_w, h, stride, buf) = a.pop.as_ref().unwrap().demo_snapshot(scale);
+            save(&format!("light_tooltip_{state}"), 0, (300.0 * scale) as i32, h, stride, &buf);
+        }
+        // the Usage tab (the panel has no light variant: it is always black)
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.page = Page::Usage;
+        a.snap_tab();
+        let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+        for state in ["normal", "zerosplit", "empty", "stale"] {
+            a.usage = crate::usage::fixture(state, now).unwrap();
+            a.gfx.begin(pw, ph).unwrap();
+            let mut hits = Vec::new();
+            crate::ui::draw(&a, EXP_W, EXP_H, &mut hits);
+            let _ = a.gfx.end();
+            let (bw, _bh, buf) = a.gfx.snapshot();
+            save(&format!("panel_usage_tab_{state}"), 0, pw, ph, bw, &buf);
+        }
     }
 
     /// The Claude usage item in every style and state (debug fixtures), the item hovered and

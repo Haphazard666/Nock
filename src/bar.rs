@@ -402,7 +402,7 @@ impl App {
             if let Some(v) = crate::usage::fit(full, room, |v| usage_width(g, v)) {
                 let cw = usage_width(g, &v);
                 let r = Rect::new(x - USAGE_GAP - cw, item_y + 1.0, cw, item_h - 2.0);
-                draw_usage(g, &v, r, bar.hot == Some(BarAct::Usage));
+                draw_usage(g, &v, r, bar.hot == Some(BarAct::Usage), bar.light);
                 hits.push((r, BarAct::Usage));
                 x = r.x;
             }
@@ -527,16 +527,46 @@ const U_CRIT_TEXT: Color = Color::rgb(0x1b, 0x13, 0x00);
 const U_STALE_TEXT: Color = Color::rgb(0x8a, 0x90, 0x9c);
 const U_STALE_CHIP: Color = Color::rgb(0x26, 0x29, 0x30);
 
-/// (text colour, chip colour) for a state. Stale wins over the level.
-pub(crate) fn usage_colors(v: &crate::usage::BarView) -> (Color, Color) {
-    use crate::usage::Level;
-    if v.stale {
-        return (U_STALE_TEXT, U_STALE_CHIP);
+// Light theme (Windows light mode): light chips with dark text; amber text gets darker to
+// read on light (6.4:1), the critical chip keeps its amber fill with dark text. Every text
+// pair is at least 4.5:1 (docs/results/usage-U4.md).
+const L_TEXT: Color = Color::rgb(0x1f, 0x23, 0x28);
+const L_CHIP: Color = Color::rgb(0xdf, 0xe3, 0xea);
+const L_FILL: Color = Color::rgb(0x3d, 0x7b, 0xe0);
+const L_TRACK: Color = Color::rgb(0xc4, 0xca, 0xd3);
+const L_RING_TRACK: Color = Color::rgb(0xb5, 0xbc, 0xc7);
+const L_AMBER_TEXT: Color = Color::rgb(0x7a, 0x4a, 0x00);
+const L_CLOSE_CHIP: Color = Color::rgb(0xfb, 0xec, 0xd2);
+const L_STALE_TEXT: Color = Color::rgb(0x5b, 0x62, 0x70);
+const L_STALE_CHIP: Color = Color::rgb(0xe9, 0xec, 0xf0);
+
+/// The chip's colours for the bar's theme.
+struct ChipPalette {
+    fill: Color,
+    track: Color,
+    ring_track: Color,
+    stale_fill: Color,
+}
+
+fn chip_palette(light: bool) -> ChipPalette {
+    if light {
+        ChipPalette { fill: L_FILL, track: L_TRACK, ring_track: L_RING_TRACK, stale_fill: L_STALE_TEXT }
+    } else {
+        ChipPalette { fill: U_FILL, track: U_TRACK, ring_track: U_RING_TRACK, stale_fill: U_STALE_TEXT }
     }
-    match v.level {
-        Level::Normal => (U_TEXT, U_CHIP),
-        Level::Close => (U_AMBER, U_CLOSE_CHIP),
-        Level::Crit => (U_CRIT_TEXT, U_AMBER),
+}
+
+/// (text colour, chip colour) for a state. Stale wins over the level.
+pub(crate) fn usage_colors(v: &crate::usage::BarView, light: bool) -> (Color, Color) {
+    use crate::usage::Level;
+    match (v.stale, v.level, light) {
+        (true, _, false) => (U_STALE_TEXT, U_STALE_CHIP),
+        (true, _, true) => (L_STALE_TEXT, L_STALE_CHIP),
+        (_, Level::Normal, false) => (U_TEXT, U_CHIP),
+        (_, Level::Normal, true) => (L_TEXT, L_CHIP),
+        (_, Level::Close, false) => (U_AMBER, U_CLOSE_CHIP),
+        (_, Level::Close, true) => (L_AMBER_TEXT, L_CLOSE_CHIP),
+        (_, Level::Crit, _) => (U_CRIT_TEXT, U_AMBER),
     }
 }
 
@@ -567,21 +597,22 @@ fn usage_width(g: &Gfx, v: &crate::usage::BarView) -> f32 {
 }
 
 /// Paint the chip into `r` (its natural width, from `usage_width`).
-fn draw_usage(g: &Gfx, v: &crate::usage::BarView, r: Rect, hot: bool) {
+fn draw_usage(g: &Gfx, v: &crate::usage::BarView, r: Rect, hot: bool, light: bool) {
     use crate::usage::Shape;
-    let (fg, chip) = usage_colors(v);
+    let (fg, chip) = usage_colors(v, light);
+    let pal = chip_palette(light);
     let f = usage_font(g, v);
     g.fill_rrect(r, 5.0, chip);
     if hot {
-        g.fill_rrect(r, 5.0, Color::white(0.08));
+        g.fill_rrect(r, 5.0, if light { Color(0.0, 0.0, 0.0, 0.06) } else { Color::white(0.08) });
     }
     let inner = Rect::new(r.x + CHIP_PAD, r.y, (r.w - 2.0 * CHIP_PAD).max(0.0), r.h);
     g.clipped(inner, || match &v.shape {
         Shape::Text => g.text(&v.label(), inner, f, fg, Align::Left),
         Shape::Ring(frac) => {
             let (cx, cy) = (inner.x + RING_D / 2.0, inner.cy());
-            let ring = if v.stale { U_STALE_TEXT } else if v.level == crate::usage::Level::Normal { U_FILL } else { U_AMBER };
-            g.stroke_arc(cx, cy, 6.0, 1.0, 2.5, U_RING_TRACK);
+            let ring = if v.stale { pal.stale_fill } else if v.level == crate::usage::Level::Normal { pal.fill } else { U_AMBER };
+            g.stroke_arc(cx, cy, 6.0, 1.0, 2.5, pal.ring_track);
             g.stroke_arc(cx, cy, 6.0, *frac, 2.5, ring);
             let tx = inner.x + RING_D + 6.0;
             g.text(&v.label(), Rect::new(tx, inner.y, (inner.x + inner.w - tx).max(0.0), inner.h), f, fg, Align::Left);
@@ -602,8 +633,8 @@ fn draw_usage(g: &Gfx, v: &crate::usage::BarView, r: Rect, hot: bool) {
                 put(name, &mut x);
                 x += 4.0;
                 let track = Rect::new(x, inner.cy() - MINI_BAR_H / 2.0, MINI_BAR_W, MINI_BAR_H);
-                g.fill_rrect(track, MINI_BAR_H / 2.0, U_TRACK);
-                let fill_c = if v.stale { U_STALE_TEXT } else if *warm { U_AMBER } else { U_FILL };
+                g.fill_rrect(track, MINI_BAR_H / 2.0, pal.track);
+                let fill_c = if v.stale { pal.stale_fill } else if *warm { U_AMBER } else { pal.fill };
                 let fw = (MINI_BAR_W * frac).max(if *frac > 0.0 { MINI_BAR_H } else { 0.0 });
                 if fw > 0.0 {
                     g.fill_rrect(Rect::new(track.x, track.y, fw, MINI_BAR_H), MINI_BAR_H / 2.0, fill_c);

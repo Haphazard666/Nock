@@ -285,8 +285,10 @@ pub fn parse_output(out: &str, now: i64) -> Fetched {
     Fetched { plan, result }
 }
 
-/// The parts of the response the UI shows. None when it has no usage at all.
+/// The parts of the response the UI shows. An answer of the right shape with no limits in it
+/// gives a snapshot with no limits ("No usage data yet"); None when it isn't a usage answer.
 pub fn parse_body(j: &Json, now: i64) -> Option<UsageSnapshot> {
+    let usage_shaped = j.get("limits").and_then(Json::arr).is_some() || j.get("five_hour").is_some() || j.get("seven_day").is_some();
     let mut limits: Vec<Limit> = j.get("limits").and_then(Json::arr).unwrap_or(&[]).iter().filter_map(parse_limit).collect();
     if limits.is_empty() {
         // older answer shape: only the 5-hour and 7-day windows
@@ -299,7 +301,7 @@ pub fn parse_body(j: &Json, now: i64) -> Option<UsageSnapshot> {
             }
         }
     }
-    if limits.is_empty() {
+    if limits.is_empty() && !usage_shaped {
         return None;
     }
     let products = j
@@ -451,18 +453,67 @@ pub fn local_day_time(utc: i64, offset: i64) -> String {
     format!("{} {:02}:{:02}", DAYS[days.rem_euclid(7) as usize], secs / 3600, (secs % 3600) / 60)
 }
 
-/// The same with this PC's current UTC offset.
+/// The same in this PC's time zone, with the daylight-saving rule of that date.
 pub fn reset_local(utc: i64) -> String {
-    local_day_time(utc, crate::cal::now().1)
+    local_day_time(utc, local_offset_at(utc))
+}
+
+/// Local - UTC (seconds) at the instant `utc`, in this PC's time zone, using Windows' rules for
+/// that date (so a reset after a daylight-saving change shows its real local time).
+pub fn local_offset_at(utc: i64) -> i64 {
+    use windows::Win32::System::Time::{GetDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION};
+    let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    unsafe {
+        GetDynamicTimeZoneInformation(&mut z);
+    }
+    offset_in_zone(utc, &z).unwrap_or_else(|| crate::cal::now().1)
+}
+
+/// Local - UTC (seconds) at `utc` in the zone `z` (Windows' own conversion for that date).
+fn offset_in_zone(utc: i64, z: &windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION) -> Option<i64> {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
+    let (y, m, d) = civil_from_days(utc.div_euclid(86400));
+    let s = utc.rem_euclid(86400);
+    let st = SYSTEMTIME {
+        wYear: u16::try_from(y).ok()?,
+        wMonth: m as u16,
+        wDay: d as u16,
+        wHour: (s / 3600) as u16,
+        wMinute: (s % 3600 / 60) as u16,
+        wSecond: (s % 60) as u16,
+        ..Default::default()
+    };
+    let mut local = SYSTEMTIME::default();
+    unsafe { SystemTimeToTzSpecificLocalTimeEx(Some(z), &st, &mut local).ok()? };
+    let back = crate::cal::days_from_civil(local.wYear as i64, local.wMonth as i64, local.wDay as i64) * 86400
+        + local.wHour as i64 * 3600
+        + local.wMinute as i64 * 60
+        + local.wSecond as i64;
+    Some(back - utc)
+}
+
+/// Days since 1970-01-01 -> (year, month, day). (H. Hinnant's algorithm.)
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 /// One line for the debug log: every limit with %, reset, countdown and forecast. No secrets.
-pub fn summary(s: &UsageSnapshot, now: i64, offset: i64) -> String {
+/// `offset(utc)` = local - UTC at that instant (`local_offset_at` in the app).
+pub fn summary(s: &UsageSnapshot, now: i64, offset: impl Fn(i64) -> i64) -> String {
     let limits: Vec<String> = s
         .limits
         .iter()
         .map(|l| {
-            let reset = l.resets_at.map_or("no reset".into(), |r| format!("resets {} (in {})", local_day_time(r, offset), countdown(r, now)));
+            let reset = l.resets_at.map_or("no reset".into(), |r| format!("resets {} (in {})", local_day_time(r, offset(r)), countdown(r, now)));
             let fc = forecast(l, now).map_or(String::new(), |f| format!(" forecast {f:.0}%"));
             format!("{} {:.0}% {reset}{fc}", l.name, l.percent)
         })
@@ -736,8 +787,8 @@ pub fn forecast_line(l: &Limit, now: i64) -> Option<String> {
     forecast(l, now).map(|f| format!("at this pace you end the week at ~{f:.0}%"))
 }
 
-/// Every limit as a meter, in server order. `offset` = local - UTC, seconds.
-pub fn meters(s: &UsageSnapshot, warn: u8, crit: u8, now: i64, offset: i64) -> Vec<Meter> {
+/// Every limit as a meter, in server order. `offset(utc)` = local - UTC at that instant.
+pub fn meters(s: &UsageSnapshot, warn: u8, crit: u8, now: i64, offset: impl Fn(i64) -> i64) -> Vec<Meter> {
     s.limits
         .iter()
         .map(|l| {
@@ -750,7 +801,7 @@ pub fn meters(s: &UsageSnapshot, warn: u8, crit: u8, now: i64, offset: i64) -> V
             let reset = match l.resets_at {
                 None => "not started".to_string(),
                 Some(r) if r <= now => "resetting...".to_string(),
-                Some(r) => format!("resets in {} · {}", countdown(r, now), local_day_time(r, offset)),
+                Some(r) => format!("resets in {} · {}", countdown(r, now), local_day_time(r, offset(r))),
             };
             Meter {
                 name: meter_name(l),
@@ -763,6 +814,11 @@ pub fn meters(s: &UsageSnapshot, warn: u8, crit: u8, now: i64, offset: i64) -> V
             }
         })
         .collect()
+}
+
+/// The product rows worth a line: those that round to at least 1%. Empty = hide the section.
+pub fn shown_products(s: &UsageSnapshot) -> Vec<&Product> {
+    s.products.iter().filter(|p| p.percent >= 0.5).collect()
 }
 
 /// The Usage tab's one-line hint for a stale reason.
@@ -812,6 +868,13 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
         "nodata" => {
             return Some(Usage { error: Some(StaleReason::Missing), ..Default::default() });
         }
+        // a good answer with no limits in it
+        "empty" => {
+            let snap = UsageSnapshot { limits: Vec::new(), products: Vec::new(), plan: Some("Max 5x".into()), fetched_at: now - 60 };
+            return Some(Usage { snap: Some(snap), ..Default::default() });
+        }
+        // every product at 0%: the split section is hidden
+        "zerosplit" => (29.0, Some(2 * 3600 + 10 * 60), 4.0),
         _ => return None,
     };
     let week = 2 * 86400 + 23 * 3600;
@@ -823,11 +886,19 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
         ],
         products: vec![
             Product { name: "Claude Code".into(), percent: 21.0, percent_of_limit: 9.0 },
+            Product { name: "Chats".into(), percent: 0.0, percent_of_limit: 0.0 },
             Product { name: "Cowork".into(), percent: 79.0, percent_of_limit: 32.0 },
+            Product { name: "Other".into(), percent: 0.0, percent_of_limit: 0.0 },
         ],
         plan: Some("Max 5x".into()),
         fetched_at: now - 3 * 60,
     };
+    let mut snap = snap;
+    if name == "zerosplit" {
+        for p in &mut snap.products {
+            p.percent = 0.0;
+        }
+    }
     let error = (name == "stale").then_some(StaleReason::Expired);
     Some(Usage { snap: Some(snap), error, ..Default::default() })
 }
@@ -882,7 +953,9 @@ mod tests {
         let body = r#"{"five_hour":{"utilization":10.0,"resets_at":"2026-11-30T15:00:00+00:00"},"seven_day":{"utilization":20.0,"resets_at":null},"limits":null}"#;
         let s = parse_body(&json::parse(body).unwrap(), AT).unwrap();
         assert_eq!(s.limits.iter().map(|l| (l.name.as_str(), l.percent)).collect::<Vec<_>>(), [("5-hour", 10.0), ("Weekly", 20.0)]);
-        assert_eq!(parse_body(&json::parse(r#"{"limits":[]}"#).unwrap(), AT), None);
+        // an empty limits[] is a usage answer with nothing in it, not a refusal
+        assert_eq!(parse_body(&json::parse(r#"{"limits":[]}"#).unwrap(), AT).map(|s| s.limits.len()), Some(0));
+        assert_eq!(parse_body(&json::parse(r#"{"something":"else"}"#).unwrap(), AT), None);
     }
 
     #[test]
@@ -1053,7 +1126,7 @@ mod tests {
         let failure = f.result.as_ref().err().cloned();
         u.apply(f, now);
         let line = match (failure, &u.snap) {
-            (None, Some(s)) => format!("ok {}", summary(s, now, crate::cal::now().1)),
+            (None, Some(s)) => format!("ok {}", summary(s, now, local_offset_at)),
             (e, _) => format!("fail {e:?}"),
         };
         trace(&line);
@@ -1065,7 +1138,7 @@ mod tests {
     fn summary_line_has_numbers_and_no_secrets() {
         let mut s = snap();
         s.plan = Some("Max 5x".into());
-        let line = summary(&s, AT, 2 * 3600);
+        let line = summary(&s, AT, |_| 2 * 3600);
         assert!(line.contains("plan=Max 5x"));
         assert!(line.contains("5-hour 34% resets Mon 14:29 (in 18m)"), "{line}");
         assert!(line.contains("Weekly 42% resets Thu 13:59 (in 2d 23h)"), "{line}");
@@ -1237,6 +1310,10 @@ mod tests {
         assert_eq!(lv("notstarted"), Some((Level::Normal, false)));
         assert_eq!(lv("scoped"), Some((Level::Close, false)));
         assert_eq!(lv("nodata"), Some((Level::Normal, true)));
+        assert_eq!(lv("empty"), None, "no limits: no chip");
+        assert_eq!(lv("zerosplit"), Some((Level::Normal, false)));
+        assert!(shown_products(fixture("zerosplit", AT).unwrap().snap.as_ref().unwrap()).is_empty());
+        assert_eq!(shown_products(fixture("normal", AT).unwrap().snap.as_ref().unwrap()).len(), 2);
         assert!(fixture("nope", AT).is_none());
     }
 
@@ -1298,7 +1375,7 @@ mod tests {
     #[test]
     fn meters_in_server_order_with_states() {
         let u = std3(74.0, 41.0, 93.0);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, 2 * 3600);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 2 * 3600);
         let got: Vec<(&str, &str, Level)> = m.iter().map(|m| (m.name.as_str(), m.pct.as_str(), m.level)).collect();
         assert_eq!(got, [("5-hour session", "▲ 74%", Level::Close), ("Weekly, all models", "41%", Level::Normal), ("Weekly, Fable", "! 93%", Level::Crit)]);
         assert_eq!(m[0].frac, 0.74);
@@ -1313,7 +1390,7 @@ mod tests {
     #[test]
     fn meter_without_a_reset_time() {
         let u = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 41.0, None)]);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, 0);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0);
         for x in &m {
             assert_eq!(x.reset, "not started");
             assert_eq!(x.tick, None, "no pace tick without a reset time");
@@ -1321,20 +1398,20 @@ mod tests {
         }
         // a reset already passed
         let p = usage(vec![lim("session", "5-hour", 50.0, Some(-1))]);
-        assert_eq!(meters(p.snap.as_ref().unwrap(), 70, 90, AT, 0)[0].reset, "resetting...");
+        assert_eq!(meters(p.snap.as_ref().unwrap(), 70, 90, AT, |_| 0)[0].reset, "resetting...");
     }
 
     #[test]
     fn forecast_only_under_the_weekly_all_models_meter() {
         let u = std3(29.0, 42.0, 4.0);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, 0);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0);
         assert_eq!(m[0].forecast, None, "not for the 5-hour window");
         assert_eq!(m[2].forecast, None, "not for a single model");
         // 4 of 7 days gone at 42%: 73.5% -> "~74%" (rounded)
         assert_eq!(m[1].forecast.as_deref(), Some("at this pace you end the week at ~74%"));
         // too early in the week: no forecast
         let early = usage(vec![lim("weekly_all", "Weekly", 3.0, Some(7 * 86400 - 600))]);
-        assert_eq!(meters(early.snap.as_ref().unwrap(), 70, 90, AT, 0)[0].forecast, None);
+        assert_eq!(meters(early.snap.as_ref().unwrap(), 70, 90, AT, |_| 0)[0].forecast, None);
     }
 
     #[test]
@@ -1360,5 +1437,116 @@ mod tests {
         assert_eq!(meter_name(&lim("something_new", "Odd", 1.0, None)), "Weekly, Odd", "unknown weekly-group kinds");
         let other = Limit { group: "monthly".into(), ..lim("monthly_x", "Monthly", 1.0, None) };
         assert_eq!(meter_name(&other), "Monthly");
+    }
+
+    // ------------------------------------------------------------- U4
+
+    /// A Windows time zone by its key ("Israel Standard Time").
+    fn zone(key: &str) -> windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION {
+        use windows::Win32::System::Time::{EnumDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION};
+        for i in 0.. {
+            let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            if unsafe { EnumDynamicTimeZoneInformation(i, &mut z) } != 0 {
+                break;
+            }
+            let name = String::from_utf16_lossy(&z.TimeZoneKeyName);
+            if name.trim_end_matches('\0') == key {
+                return z;
+            }
+        }
+        panic!("Windows doesn't know the zone {key}");
+    }
+
+    #[test]
+    fn reset_times_follow_israel_daylight_saving() {
+        let il = zone("Israel Standard Time");
+        let at = |iso: &str| {
+            let u = parse_iso(iso).unwrap();
+            local_day_time(u, offset_in_zone(u, &il).unwrap())
+        };
+        // DST ends on the last Sunday of October (25 Oct 2026, 02:00): +3 before, +2 after
+        assert_eq!(at("2026-10-24T12:00:00Z"), "Sat 15:00");
+        assert_eq!(at("2026-10-25T12:00:00Z"), "Sun 14:00");
+        // DST starts on the Friday before the last Sunday of March (27 Mar 2026, 02:00)
+        assert_eq!(at("2026-03-26T12:00:00Z"), "Thu 14:00");
+        assert_eq!(at("2026-03-27T12:00:00Z"), "Fri 15:00");
+        // a weekly reset seen from before the October change: the label uses the reset date's
+        // offset (+2, 11:00), not today's (+3 would say 12:00)
+        let now = parse_iso("2026-10-22T12:00:00Z").unwrap();
+        let reset = parse_iso("2026-10-27T09:00:00Z").unwrap();
+        assert_eq!(offset_in_zone(now, &il), Some(3 * 3600));
+        assert_eq!(local_day_time(reset, offset_in_zone(reset, &il).unwrap()), "Tue 11:00");
+        // the countdown is real elapsed time (117 h), unaffected by the clock change
+        assert_eq!(countdown(reset, now), "4d 21h");
+        // the same through meters(), with the zone's per-date offset
+        let u = usage(vec![Limit { resets_at: Some(reset), ..lim("weekly_all", "Weekly", 40.0, None) }]);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, now, |t| offset_in_zone(t, &il).unwrap());
+        assert_eq!(m[0].reset, "resets in 4d 21h · Tue 11:00");
+    }
+
+    #[test]
+    fn civil_dates_round_trip() {
+        for days in [-1, 0, 1, 59, 60, 365, 10_957, 20_786, 20_787, 47_482] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(crate::cal::days_from_civil(y, m as i64, d as i64), days, "{y}-{m}-{d}");
+        }
+        assert_eq!(civil_from_days(20_787), (2026, 11, 30));
+    }
+
+    #[test]
+    fn this_pc_offset_is_whole_minutes() {
+        let off = local_offset_at(AT);
+        assert_eq!(off % 60, 0);
+        assert!(off.abs() <= 14 * 3600);
+    }
+
+    #[test]
+    fn product_rows_at_zero_are_hidden() {
+        let mut s = UsageSnapshot { products: vec![], ..Default::default() };
+        let p = |n: &str, v: f32| Product { name: n.into(), percent: v, percent_of_limit: 0.0 };
+        s.products = vec![p("Claude Code", 22.0), p("Chats", 0.0), p("Cowork", 78.0), p("Other", 0.4)];
+        let names: Vec<&str> = shown_products(&s).iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Claude Code", "Cowork"]);
+        s.products = vec![p("Chats", 0.0), p("Other", 0.0)];
+        assert!(shown_products(&s).is_empty(), "all at 0%: the section is hidden");
+        // the recorded response has two 0% rows
+        assert_eq!(shown_products(&snap()).len(), 2);
+    }
+
+    #[test]
+    fn empty_limits_mean_no_data_and_no_chip() {
+        let f = parse_output(r#"PLAN|max|x
+BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"#, AT);
+        let mut u = Usage::default();
+        u.apply(f, AT);
+        assert_eq!(u.snap.as_ref().map(|s| s.limits.len()), Some(0));
+        assert_eq!(u.stale(AT), None, "a good answer, just empty");
+        for style in 1..=4 {
+            assert_eq!(bar_view(&u, style, 70, 90, AT), None, "style {style}: chip hidden");
+        }
+        assert!(meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0).is_empty());
+    }
+
+    #[test]
+    fn a_limit_over_100_percent() {
+        let u = usage(vec![lim("session", "5-hour", 130.0, Some(600)), lim("weekly_all", "Weekly", 40.0, Some(86_400))]);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0);
+        assert_eq!((m[0].pct.as_str(), m[0].frac, m[0].level), ("! 130%", 1.0, Level::Crit));
+        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "! 5h 130% · resets in 10m");
+        assert_eq!(bar_view(&u, 3, 70, 90, AT).unwrap().shorter.last().map(String::as_str), Some("! 130%"));
+    }
+
+    #[test]
+    fn an_unknown_limit_is_shown_as_given() {
+        let body = r#"{"limits":[
+            {"kind":"monthly_tokens","group":"monthly","percent":12,"resets_at":"2026-12-31T00:00:00Z"},
+            {"kind":"weekly_scoped","group":"weekly","percent":3,"scope":{"model":{"display_name":"Opus 9"}}}]}"#;
+        let s = parse_body(&json::parse(body).unwrap(), AT).unwrap();
+        let m = meters(&s, 70, 90, AT, |_| 0);
+        assert_eq!(m[0].name, "monthly_tokens");
+        assert_eq!(m[1].name, "Weekly, Opus 9");
+        assert_eq!(short_name(&s.limits[0]), "monthly_tokens");
+        assert_eq!(window_secs(&s.limits[0]), None, "an unknown window has no pace tick");
+        assert_eq!(m[0].tick, None);
     }
 }
