@@ -458,6 +458,18 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             let _ = AppendMenuW(sub, MF_STRING | mark(4), 94, w!("Next meeting"));
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Idle glance"));
         }
+        if let Ok(sub) = CreatePopupMenu() {
+            // radio items: one of them is always the current style
+            let cur = a.cfg.usage_style;
+            let mark = |id: u8| if cur == id { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(sub, MF_STRING | mark(0), 101, w!("Off"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(1), 102, w!("Text"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(2), 103, w!("Mini bars"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(3), 104, w!("Ring"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(4), 105, w!("Only when close"));
+            let _ = CheckMenuRadioItem(sub, 101, 105, 101 + cur.min(4) as u32, MF_BYCOMMAND.0);
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Claude usage"));
+        }
         let fb = if a.cfg.idle_focus_bar { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | fb, 95, w!("Show focus progress on the notch"));
         let dl = if a.cfg.day_line { MF_CHECKED } else { MF_UNCHECKED };
@@ -579,6 +591,7 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             15 => sys::check_update(hwnd.0 as isize),
             20..=29 => a.set_buddy((cmd.0 - 20) as u8),
             90..=94 => a.set_idle_glance((cmd.0 - 90) as u8),
+            101..=105 => a.set_usage_style((cmd.0 - 101) as u8),
             95 => a.toggle_idle_focus_bar(),
             96 => a.toggle_day_line(),
             97 => a.toggle_idle_cycle(),

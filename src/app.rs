@@ -204,12 +204,16 @@ pub enum Page {
     Stats,
     Power,
     Radio,
+    /// Claude plan usage (a placeholder until U3).
+    Usage,
 }
 
-/// Every tab, in order. The Radio tab is left out when `radio=0` (see `App::pages`).
-pub const PAGES: [Page; 10] = [
+/// Every page, in order. The Radio tab is left out when `radio=0`; the Usage page has no
+/// tab yet and is opened from the bar item (see `App::pages`).
+pub const PAGES: [Page; 11] = [
     Page::Media,
     Page::Radio,
+    Page::Usage,
     Page::Controls,
     Page::Tasks,
     Page::Stats,
@@ -1436,7 +1440,11 @@ impl App {
                 self.smart_tick();
                 if self.bar_visible() {
                     self.refresh_bar_data();
+                    // also moves the usage countdowns on (drawn from the cached snapshot)
                     self.render_bar();
+                    if self.pop_kind() == Some(crate::bar::BarAct::Usage) {
+                        self.render_pop();
+                    }
                 }
                 // a meeting entering or leaving the window changes the glance width
                 let gx = self.glance_extra_w();
@@ -1779,11 +1787,59 @@ impl App {
     /// Start or stop the Claude usage polling to match `usage_style` (any style = poll).
     /// Starting also fetches at once.
     pub fn sync_usage(&mut self) {
+        // debug builds: NOCK_USAGE_FIXTURE=<name> shows a made-up state and fetches nothing
+        #[cfg(debug_assertions)]
+        if let Some(name) = std::env::var_os("NOCK_USAGE_FIXTURE") {
+            let name = name.to_string_lossy().to_string();
+            if let Some(u) = crate::usage::fixture(&name, crate::usage::now_utc()) {
+                crate::usage::trace(&format!("fixture {name}"));
+                self.usage = u;
+                self.kill_timer(T_USAGE);
+                self.render_bar();
+                return;
+            }
+        }
         if self.cfg.usage_style != 0 {
             self.set_timer(T_USAGE, crate::usage::POLL_MS);
             self.usage_refresh();
         } else {
             self.kill_timer(T_USAGE);
+        }
+    }
+
+    /// Tray: the usage item's style (0 off, 1 to 4 = a to d). Off hides the item, the tab and
+    /// stops polling; turning it back on fetches at once.
+    pub fn set_usage_style(&mut self, v: u8) {
+        let was_off = self.cfg.usage_style == 0;
+        self.cfg.usage_style = v.min(4);
+        store::save_config(&self.cfg);
+        if self.cfg.usage_style == 0 {
+            self.kill_timer(T_USAGE);
+            if self.pop_kind() == Some(crate::bar::BarAct::Usage) {
+                self.close_pop();
+            }
+            if self.page == Page::Usage {
+                self.select_page(Page::Media);
+            }
+        } else if was_off {
+            self.sync_usage();
+        }
+        self.render_bar();
+        if self.expanded && self.anim_ms == 0 {
+            self.render();
+        }
+    }
+
+    /// The usage item was clicked: open the panel on the Usage tab.
+    pub fn open_usage_page(&mut self) {
+        self.close_pop();
+        if !self.expanded {
+            self.tucked = false;
+            self.set_expanded(true);
+        }
+        self.select_page(Page::Usage);
+        if self.anim_ms == 0 {
+            self.render();
         }
     }
 
@@ -1813,6 +1869,10 @@ impl App {
         let now = crate::usage::now_utc();
         let failure = f.result.as_ref().err().cloned();
         self.usage.apply(f, now);
+        self.render_bar();
+        if self.pop_kind() == Some(crate::bar::BarAct::Usage) {
+            self.render_pop();
+        }
         let line = match (failure, &self.usage.snap) {
             (None, Some(s)) => format!("ok {}", crate::usage::summary(s, now, crate::cal::now().1)),
             (Some(e), snap) => format!(
@@ -2646,7 +2706,17 @@ impl App {
 
     /// The tabs shown, in order (`radio=0` leaves out the Radio tab).
     pub fn pages(&self) -> Vec<Page> {
-        PAGES.iter().copied().filter(|p| *p != Page::Radio || self.cfg.radio).collect()
+        PAGES
+            .iter()
+            .copied()
+            .filter(|p| match p {
+                Page::Radio => self.cfg.radio,
+                // The tab row is full (10 tabs at the 2 px minimum gap): the Usage page is
+                // opened from the bar item only, until the PM decides where its tab goes.
+                Page::Usage => false,
+                _ => true,
+            })
+            .collect()
     }
 
     /// The Radio tab came into view: load the favorites once, and the Top list for the
@@ -3212,6 +3282,9 @@ impl App {
             let r = crate::ui::tab_rects(&pages)[i];
             self.tab_x = r.x;
             self.tab_w = r.w;
+        } else {
+            // a page with no tab (Usage): no highlight
+            self.tab_w = 0.0;
         }
     }
 
@@ -3235,6 +3308,9 @@ impl App {
                 self.tab_x = r.x;
                 self.tab_w = r.w;
             }
+        } else {
+            // a page with no tab (Usage): no highlight
+            self.tab_w = 0.0;
         }
         if self.page == Page::Stats {
             let k = (dt * 8.0).min(1.0);
@@ -4331,6 +4407,19 @@ mod radio_tests {
     }
 
     #[test]
+    fn all_tabs_fit_the_tab_row() {
+        // every tab that can be in the row (the Usage page has none, see `App::pages`)
+        let row: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Usage).collect();
+        let rects = crate::ui::tab_rects(&row);
+        assert_eq!(rects.len(), row.len());
+        let last = rects.last().unwrap();
+        assert!(rects[0].x >= 46.0 - 0.01 && last.x + last.w <= EXP_W - 46.0 + 0.01, "{rects:?}");
+        for w in rects.windows(2) {
+            assert!(w[1].x >= w[0].x + w[0].w + 2.0 - 0.01, "tabs overlap: {w:?}");
+        }
+    }
+
+    #[test]
     fn timer_ids_are_all_different() {
         let all = [
             ("anim", T_ANIM),
@@ -4905,6 +4994,7 @@ mod preview {
                     BarAct::Brightness => "brightness",
                     BarAct::Battery => "battery",
                     BarAct::Clock => "clock",
+                    BarAct::Usage => "usage",
                 };
                 format!("\"{n}\": [{:.1}, {:.1}]", r.cx(), r.cy())
             })
@@ -5161,6 +5251,122 @@ mod preview {
         buddy_shot("buddy_courier_say", 7, 1, 4, 1.0, Some("Delivery's late. Again."));
         buddy_shot("buddy_necro_say", 8, 1, 4, 1.0, Some("Death is a pause."));
         std::fs::write(format!("{dir}/coords.json"), format!("{{\n  \"bar\": {{ {} }},\n  \"tabs\": {{ {} }}\n}}", hits.join(", "), tabs.join(", "))).unwrap();
+    }
+
+    /// The Claude usage item in every style and state (debug fixtures), the item hovered and
+    /// squeezed, its tooltip, and the Usage tab. Debug build only (the fixtures).
+    /// Point APPDATA at a scratch folder: `App::new` loads config.ini and writes missing keys
+    /// back, which would change your real settings file.
+    /// APPDATA=<scratch> PREVIEW_DIR=... cargo test preview::render_usage -- --ignored
+    #[test]
+    #[ignore]
+    fn render_usage() {
+        use crate::bar::{Bar, BarAct, BAR_H};
+        use crate::pop::Pop;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
+        let scale = 2.0f32;
+        let save = |name: &str, x0: i32, w: i32, h: i32, stride: i32, buf: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(w as u32).to_le_bytes());
+            out.extend_from_slice(&(h as u32).to_le_bytes());
+            for y in 0..h {
+                let row = ((y * stride + x0) * 4) as usize;
+                out.extend_from_slice(&buf[row..row + (w * 4) as usize]);
+            }
+            std::fs::write(format!("{dir}/{name}.raw"), out).unwrap();
+        };
+        let mut a = App::new(HWND::default(), scale).expect("app");
+        a.mon = RECT { left: 0, top: 0, right: (1920.0 * scale) as i32, bottom: (1080.0 * scale) as i32 };
+        a.cfg.top_bar = true;
+        a.hidden = false;
+        a.has_volume = true;
+        a.volume = 0.6;
+        a.radios.wifi = Some(true);
+        a.radios.bluetooth = Some(true);
+        a.stats = Some((6, 49));
+        let new_bar = |a: &mut App| {
+            a.bar = Bar::new(HWND::default(), a.mon.right, scale);
+            let b = a.bar.as_mut().unwrap();
+            b.app_name = "Visual Studio Code".into();
+            b.battery = Some((89, false));
+            b.light = false;
+        };
+        new_bar(&mut a);
+        let bar_h = (BAR_H * scale).round() as i32;
+        // the right-hand part of the bar, where the item sits
+        let crop_w = (760.0 * scale) as i32;
+        let shot = |a: &App, name: &str| {
+            let (bw, _bh, buf) = a.bar.as_ref().unwrap().snapshot();
+            save(name, a.mon.right - crop_w, crop_w, bar_h, bw, &buf);
+        };
+        let now = crate::usage::now_utc();
+        for (sname, style) in [("a_text", 1u8), ("b_bars", 2), ("c_ring", 3), ("d_only_when_close", 4)] {
+            for state in ["normal", "close", "crit", "stale"] {
+                a.cfg.usage_style = style;
+                a.usage = crate::usage::fixture(state, now).unwrap();
+                a.render_bar();
+                shot(&a, &format!("bar_{sname}_{state}"));
+            }
+        }
+        // more states, in the text style
+        a.cfg.usage_style = 1;
+        for state in ["notstarted", "scoped", "nodata"] {
+            a.usage = crate::usage::fixture(state, now).unwrap();
+            a.render_bar();
+            shot(&a, &format!("bar_a_text_{state}"));
+        }
+        // hovered
+        a.usage = crate::usage::fixture("normal", now).unwrap();
+        a.bar.as_mut().unwrap().hot = Some(BarAct::Usage);
+        a.render_bar();
+        shot(&a, "bar_a_text_hover");
+        a.bar.as_mut().unwrap().hot = None;
+        // narrower screens: the chip is clipped to the room right of the notch, then left
+        // out; the other items never move
+        a.cfg.usage_style = 1;
+        a.usage = crate::usage::fixture("crit", now).unwrap();
+        for width in [1440.0f32, 1366.0, 1280.0] {
+            a.mon.right = (width * scale) as i32;
+            new_bar(&mut a);
+            a.render_bar();
+            let (bw, _bh, buf) = a.bar.as_ref().unwrap().snapshot();
+            save(&format!("bar_narrow_{width}"), 0, a.mon.right, bar_h, bw, &buf);
+        }
+        a.mon.right = (1920.0 * scale) as i32;
+        new_bar(&mut a);
+
+        // the tooltip
+        a.cfg.usage_style = 1;
+        a.pop = Pop::new(HWND::default(), scale);
+        for state in ["normal", "close", "stale", "notstarted"] {
+            a.usage = crate::usage::fixture(state, now).unwrap();
+            a.render_bar();
+            {
+                let p = a.pop.as_mut().unwrap();
+                p.kind = Some(BarAct::Usage);
+                p.tip = true;
+            }
+            a.render_pop();
+            let (_w, h, stride, buf) = a.pop.as_ref().unwrap().demo_snapshot(scale);
+            save(&format!("tooltip_{state}"), 0, (300.0 * scale) as i32, h, stride, &buf);
+        }
+
+        // the Usage tab placeholder
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.page = Page::Usage;
+        a.snap_tab();
+        let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+        a.gfx.begin(pw, ph).unwrap();
+        let mut hits = Vec::new();
+        crate::ui::draw(&a, EXP_W, EXP_H, &mut hits);
+        let _ = a.gfx.end();
+        let (bw, _bh, buf) = a.gfx.snapshot();
+        save("panel_usage_tab", 0, pw, ph, bw, &buf);
     }
 }
 

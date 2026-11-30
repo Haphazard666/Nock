@@ -481,6 +481,209 @@ pub fn trace(what: &str) {
     }
 }
 
+// ------------------------------------------------------------ bar view
+//
+// What the top-bar item shows, worked out from `Usage` alone so it can be unit tested.
+// `bar.rs` only paints a `BarView`.
+
+/// How close the highest limit is to running out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Normal,
+    /// At or over `usage_warn`.
+    Close,
+    /// At or over `usage_crit`.
+    Crit,
+}
+
+pub fn level(percent: f32, warn: u8, crit: u8) -> Level {
+    if percent >= crit as f32 {
+        Level::Crit
+    } else if percent >= warn as f32 {
+        Level::Close
+    } else {
+        Level::Normal
+    }
+}
+
+/// The short name on the bar: "5h", "Wk", else the limit's own name ("Fable").
+pub fn short_name(l: &Limit) -> String {
+    match l.kind.as_str() {
+        "session" | "five_hour" => "5h".into(),
+        "weekly_all" | "seven_day" => "Wk".into(),
+        _ => l.name.clone(),
+    }
+}
+
+/// The limit closest to running out: the highest percent, the first in server order on a tie.
+pub fn top_limit(s: &UsageSnapshot) -> Option<&Limit> {
+    s.limits.iter().fold(None, |best: Option<&Limit>, l| match best {
+        Some(b) if b.percent >= l.percent => Some(b),
+        _ => Some(l),
+    })
+}
+
+/// The two limits the text and bar styles show: the 5-hour and the all-models weekly one,
+/// else the first two in server order.
+pub fn main_pair(s: &UsageSnapshot) -> Vec<&Limit> {
+    let find = |kinds: &[&str]| s.limits.iter().find(|l| kinds.contains(&l.kind.as_str()));
+    let pair: Vec<&Limit> = [find(&["session", "five_hour"]), find(&["weekly_all", "seven_day"])].into_iter().flatten().collect();
+    if pair.len() == 2 {
+        pair
+    } else {
+        s.limits.iter().take(2).collect()
+    }
+}
+
+/// "resets in 20m", "resetting...", or "not started" for a window with no reset time yet.
+pub fn reset_text(l: &Limit, now: i64) -> String {
+    match l.resets_at {
+        None => "not started".into(),
+        Some(r) if r <= now => "resetting...".into(),
+        Some(r) => format!("resets in {}", countdown(r, now)),
+    }
+}
+
+/// What sits inside the chip besides its text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    /// Text only (style a, style d, and every style in the critical state).
+    Text,
+    /// Style b: a label and a fill fraction (0 to 1) per bar; `true` = that limit is at warn or over.
+    Bars(Vec<(String, f32, bool)>),
+    /// Style c: a ring filled to this fraction (0 to 1), before the text.
+    Ring(f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarView {
+    pub level: Level,
+    /// Any stale reason: grey italic with " ?", whatever the level.
+    pub stale: bool,
+    /// "▲ " (close), "! " (critical) or "".
+    pub prefix: String,
+    /// The main text ("5h 29% · Wk 41%"); empty for the bar style.
+    pub text: String,
+    /// " ?" when stale, else "".
+    pub suffix: String,
+    pub shape: Shape,
+}
+
+impl BarView {
+    /// Everything that is drawn as text, in order.
+    pub fn label(&self) -> String {
+        format!("{}{}{}", self.prefix, self.text, self.suffix)
+    }
+}
+
+/// The bar item for `style` (0 off, 1 to 4 = a to d), or None when nothing is shown:
+/// style off, style d while every limit is under `warn`, or no data and nothing failed yet.
+pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<BarView> {
+    if style == 0 || style > 4 {
+        return None;
+    }
+    let stale = u.stale(now).is_some();
+    let suffix = if stale { " ?".to_string() } else { String::new() };
+    let Some(s) = u.snap.as_ref().filter(|s| !s.limits.is_empty()) else {
+        // nothing to show yet; after a failure say so (except in "only when close")
+        return (u.error.is_some() && style != 4).then(|| BarView { level: Level::Normal, stale: true, prefix: String::new(), text: "Usage".into(), suffix: " ?".into(), shape: Shape::Text });
+    };
+    let top = top_limit(s)?;
+    let lv = level(top.percent, warn, crit);
+    let pct = |l: &Limit| format!("{} {:.0}%", short_name(l), l.percent.max(0.0));
+    let view = |prefix: &str, text: String, shape: Shape| Some(BarView { level: lv, stale, prefix: prefix.into(), text, suffix: suffix.clone(), shape });
+
+    // critical: one loud chip in every style
+    if lv == Level::Crit {
+        return view("! ", format!("{} · {}", pct(top), reset_text(top, now)), Shape::Text);
+    }
+    let prefix = if lv == Level::Close { "▲ " } else { "" };
+    let pair = main_pair(s);
+    match style {
+        1 => {
+            let mut parts: Vec<String> = pair.iter().map(|l| pct(l)).collect();
+            if lv == Level::Close && !pair.iter().any(|l| std::ptr::eq(*l, top)) {
+                parts.push(pct(top));
+            }
+            view(prefix, parts.join(" · "), Shape::Text)
+        }
+        2 => {
+            let bars = pair.iter().map(|l| (short_name(l), (l.percent / 100.0).clamp(0.0, 1.0), level(l.percent, warn, crit) != Level::Normal)).collect();
+            view(prefix, String::new(), Shape::Bars(bars))
+        }
+        3 => view(prefix, pct(top), Shape::Ring((top.percent / 100.0).clamp(0.0, 1.0))),
+        _ => (lv == Level::Close).then(|| BarView { level: lv, stale, prefix: prefix.into(), text: format!("{} · {}", pct(top), reset_text(top, now)), suffix: suffix.clone(), shape: Shape::Text }),
+    }
+}
+
+/// "updated just now", "updated 1 min ago", "updated 14 min ago", "updated 2 h ago".
+pub fn updated_text(fetched_at: i64, now: i64) -> String {
+    let m = (now - fetched_at).max(0) / 60;
+    match m {
+        0 => "updated just now".into(),
+        1..=119 => format!("updated {m} min ago"),
+        _ => format!("updated {} h ago", m / 60),
+    }
+}
+
+/// The tooltip's explanation of a stale reason.
+pub fn stale_text(r: StaleReason) -> &'static str {
+    match r {
+        StaleReason::Expired => "Sign-in expired: run Claude Code to renew",
+        StaleReason::Missing => "No Claude Code sign-in on this PC",
+        StaleReason::Network => "No connection to Claude",
+        StaleReason::RateLimited => "Rate-limited: trying again later",
+        StaleReason::Server => "Server error: trying again later",
+        StaleReason::Rejected => "Claude refused the request",
+        StaleReason::Old => "Not updated for over 10 minutes",
+    }
+}
+
+// --------------------------------------------------------- debug fixture
+
+/// Debug builds only: a made-up state for screenshots and checks, by name:
+/// `normal`, `close`, `crit`, `stale`, `notstarted`, `scoped` (a model limit is the highest),
+/// `nodata` (a failure before any data). Set `NOCK_USAGE_FIXTURE=<name>` to start Nock with it
+/// (no fetching then).
+#[cfg(debug_assertions)]
+pub fn fixture(name: &str, now: i64) -> Option<Usage> {
+    let lim = |kind: &str, group: &str, name: &str, percent: f32, left: Option<i64>| Limit {
+        kind: kind.into(),
+        group: group.into(),
+        name: name.into(),
+        percent,
+        resets_at: left.map(|l| now + l),
+        severity: "normal".into(),
+    };
+    let (h5, h5_left, model) = match name {
+        "normal" | "stale" => (29.0, Some(2 * 3600 + 10 * 60), 4.0),
+        "close" => (74.0, Some(40 * 60), 4.0),
+        "crit" => (93.0, Some(20 * 60), 4.0),
+        "notstarted" => (0.0, None, 4.0),
+        "scoped" => (29.0, Some(2 * 3600 + 10 * 60), 78.0),
+        "nodata" => {
+            return Some(Usage { error: Some(StaleReason::Missing), ..Default::default() });
+        }
+        _ => return None,
+    };
+    let week = 2 * 86400 + 23 * 3600;
+    let snap = UsageSnapshot {
+        limits: vec![
+            lim("session", "session", "5-hour", h5, h5_left),
+            lim("weekly_all", "weekly", "Weekly", 41.0, Some(week)),
+            lim("weekly_scoped", "weekly", "Fable", model, Some(week)),
+        ],
+        products: vec![
+            Product { name: "Claude Code".into(), percent: 21.0, percent_of_limit: 9.0 },
+            Product { name: "Cowork".into(), percent: 79.0, percent_of_limit: 32.0 },
+        ],
+        plan: Some("Max 5x".into()),
+        fetched_at: now - 3 * 60,
+    };
+    let error = (name == "stale").then_some(StaleReason::Expired);
+    Some(Usage { snap: Some(snap), error, ..Default::default() })
+}
+
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -720,5 +923,172 @@ mod tests {
         assert!(line.contains("Weekly 42% resets Thu 13:59 (in 2d 23h)"), "{line}");
         assert!(line.contains("Fable 4%"), "{line}");
         assert!(line.contains("Cowork 80%"), "{line}");
+    }
+
+    // ---------------------------------------------------------- bar view
+
+    fn lim(kind: &str, name: &str, percent: f32, left: Option<i64>) -> Limit {
+        let group = if kind == "session" { "session" } else { "weekly" };
+        Limit { kind: kind.into(), group: group.into(), name: name.into(), percent, resets_at: left.map(|l| AT + l), severity: String::new() }
+    }
+
+    fn usage(limits: Vec<Limit>) -> Usage {
+        Usage { snap: Some(UsageSnapshot { limits, products: vec![], plan: None, fetched_at: AT }), ..Default::default() }
+    }
+
+    fn std3(h5: f32, wk: f32, model: f32) -> Usage {
+        usage(vec![lim("session", "5-hour", h5, Some(20 * 60)), lim("weekly_all", "Weekly", wk, Some(3 * 86400)), lim("weekly_scoped", "Fable", model, Some(3 * 86400))])
+    }
+
+    #[test]
+    fn level_thresholds() {
+        assert_eq!(level(69.9, 70, 90), Level::Normal);
+        assert_eq!(level(70.0, 70, 90), Level::Close);
+        assert_eq!(level(89.9, 70, 90), Level::Close);
+        assert_eq!(level(90.0, 70, 90), Level::Crit);
+        assert_eq!(level(150.0, 70, 90), Level::Crit);
+        // custom thresholds from config.ini
+        assert_eq!(level(50.0, 50, 80), Level::Close);
+        assert_eq!(level(80.0, 50, 80), Level::Crit);
+        // warn above crit: crit still wins
+        assert_eq!(level(85.0, 95, 80), Level::Crit);
+    }
+
+    #[test]
+    fn the_highest_limit_drives_the_state() {
+        let u = std3(10.0, 20.0, 75.0);
+        let s = u.snap.as_ref().unwrap();
+        assert_eq!(top_limit(s).unwrap().name, "Fable");
+        // a model limit over warn makes every style "close", even though 5h and Wk are low
+        for style in 1..=4 {
+            assert_eq!(bar_view(&u, style, 70, 90, AT).unwrap().level, Level::Close, "style {style}");
+        }
+        // text style names the culprit when it isn't one of the two shown
+        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "▲ 5h 10% · Wk 20% · Fable 75%");
+        // a tie goes to the first in server order
+        let t = std3(50.0, 50.0, 10.0);
+        assert_eq!(top_limit(t.snap.as_ref().unwrap()).unwrap().kind, "session");
+    }
+
+    #[test]
+    fn each_style_normal() {
+        let u = std3(29.0, 41.0, 4.0);
+        assert_eq!(bar_view(&u, 0, 70, 90, AT), None);
+        let a = bar_view(&u, 1, 70, 90, AT).unwrap();
+        assert_eq!((a.label(), a.level, a.stale), ("5h 29% · Wk 41%".into(), Level::Normal, false));
+        let b = bar_view(&u, 2, 70, 90, AT).unwrap();
+        assert_eq!(b.label(), "");
+        assert_eq!(b.shape, Shape::Bars(vec![("5h".into(), 0.29, false), ("Wk".into(), 0.41, false)]));
+        let c = bar_view(&u, 3, 70, 90, AT).unwrap();
+        assert_eq!((c.label(), c.shape), ("Wk 41%".into(), Shape::Ring(0.41)));
+        assert_eq!(bar_view(&u, 4, 70, 90, AT), None, "style d hides below warn");
+    }
+
+    #[test]
+    fn each_style_close() {
+        let u = std3(74.0, 41.0, 4.0);
+        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "▲ 5h 74% · Wk 41%");
+        let b = bar_view(&u, 2, 70, 90, AT).unwrap();
+        assert_eq!(b.prefix, "▲ ");
+        assert_eq!(b.shape, Shape::Bars(vec![("5h".into(), 0.74, true), ("Wk".into(), 0.41, false)]));
+        let c = bar_view(&u, 3, 70, 90, AT).unwrap();
+        assert_eq!((c.label(), c.shape), ("▲ 5h 74%".into(), Shape::Ring(0.74)));
+        assert_eq!(bar_view(&u, 4, 70, 90, AT).unwrap().label(), "▲ 5h 74% · resets in 20m");
+    }
+
+    #[test]
+    fn every_style_is_the_same_chip_when_critical() {
+        let u = std3(93.0, 41.0, 4.0);
+        for style in 1..=4 {
+            let v = bar_view(&u, style, 70, 90, AT).unwrap();
+            assert_eq!((v.level, v.label(), v.shape), (Level::Crit, "! 5h 93% · resets in 20m".into(), Shape::Text), "style {style}");
+        }
+        let w = std3(10.0, 95.0, 4.0);
+        assert_eq!(bar_view(&w, 1, 70, 90, AT).unwrap().label(), "! Wk 95% · resets in 3d 0h");
+    }
+
+    #[test]
+    fn a_window_that_has_not_started() {
+        // right after a 5-hour reset the server sends 0% and resets_at null
+        let u = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 41.0, Some(3 * 86400))]);
+        assert_eq!(reset_text(&u.snap.as_ref().unwrap().limits[0], AT), "not started");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "5h 0% · Wk 41%");
+        // a limit with no reset time can still be the highest; it never shows a countdown
+        let v = usage(vec![lim("weekly_all", "Weekly", 95.0, None)]);
+        assert_eq!(bar_view(&v, 4, 70, 90, AT).unwrap().label(), "! Wk 95% · not started");
+        assert_eq!(forecast(&v.snap.as_ref().unwrap().limits[0], AT), None);
+        // a reset in the past
+        let p = usage(vec![lim("session", "5-hour", 91.0, Some(-5))]);
+        assert_eq!(bar_view(&p, 1, 70, 90, AT).unwrap().label(), "! 5h 91% · resetting...");
+    }
+
+    #[test]
+    fn stale_overrides_colour_but_keeps_the_warning_symbol() {
+        for (h5, lv) in [(29.0, Level::Normal), (74.0, Level::Close), (93.0, Level::Crit)] {
+            let mut u = std3(h5, 41.0, 4.0);
+            u.error = Some(StaleReason::Expired);
+            let v = bar_view(&u, 1, 70, 90, AT).unwrap();
+            assert!(v.stale, "{lv:?}");
+            assert_eq!(v.level, lv, "the level is kept so the symbol stays");
+            assert!(v.label().ends_with(" ?"), "{}", v.label());
+        }
+        // old data (10 min + 1 s) is stale too
+        let u = std3(29.0, 41.0, 4.0);
+        assert!(!bar_view(&u, 1, 70, 90, AT + STALE_SECS).unwrap().stale);
+        assert!(bar_view(&u, 1, 70, 90, AT + STALE_SECS + 1).unwrap().stale);
+        // style d stays hidden when stale but nothing is close
+        let mut q = std3(29.0, 41.0, 4.0);
+        q.error = Some(StaleReason::Network);
+        assert_eq!(bar_view(&q, 4, 70, 90, AT), None);
+    }
+
+    #[test]
+    fn no_data_yet() {
+        let u = Usage::default();
+        for style in 1..=4 {
+            assert_eq!(bar_view(&u, style, 70, 90, AT), None, "nothing before the first answer");
+        }
+        let f = Usage { error: Some(StaleReason::Missing), ..Default::default() };
+        let v = bar_view(&f, 1, 70, 90, AT).unwrap();
+        assert_eq!((v.label(), v.stale), ("Usage ?".into(), true));
+        assert_eq!(bar_view(&f, 4, 70, 90, AT), None);
+    }
+
+    #[test]
+    fn short_names_and_pairs() {
+        assert_eq!(short_name(&lim("session", "5-hour", 1.0, None)), "5h");
+        assert_eq!(short_name(&lim("weekly_all", "Weekly", 1.0, None)), "Wk");
+        assert_eq!(short_name(&lim("weekly_scoped", "Fable", 1.0, None)), "Fable");
+        // no 5-hour limit: the first two in server order
+        let u = usage(vec![lim("weekly_scoped", "Fable", 5.0, None), lim("weekly_all", "Weekly", 9.0, None), lim("weekly_scoped", "Opus", 1.0, None)]);
+        let names: Vec<String> = main_pair(u.snap.as_ref().unwrap()).iter().map(|l| short_name(l)).collect();
+        assert_eq!(names, ["Fable", "Wk"]);
+    }
+
+    #[test]
+    fn updated_and_stale_texts() {
+        assert_eq!(updated_text(AT, AT + 30), "updated just now");
+        assert_eq!(updated_text(AT, AT + 60), "updated 1 min ago");
+        assert_eq!(updated_text(AT, AT + 14 * 60 + 59), "updated 14 min ago");
+        assert_eq!(updated_text(AT, AT + 3 * 3600), "updated 3 h ago");
+        for r in [StaleReason::Expired, StaleReason::Missing, StaleReason::Network, StaleReason::RateLimited, StaleReason::Server, StaleReason::Rejected, StaleReason::Old] {
+            assert!(!stale_text(r).is_empty());
+        }
+    }
+
+    #[test]
+    fn fixtures_cover_every_state() {
+        let lv = |n: &str| {
+            let u = fixture(n, AT).unwrap();
+            bar_view(&u, 1, 70, 90, AT).map(|v| (v.level, v.stale))
+        };
+        assert_eq!(lv("normal"), Some((Level::Normal, false)));
+        assert_eq!(lv("close"), Some((Level::Close, false)));
+        assert_eq!(lv("crit"), Some((Level::Crit, false)));
+        assert_eq!(lv("stale"), Some((Level::Normal, true)));
+        assert_eq!(lv("notstarted"), Some((Level::Normal, false)));
+        assert_eq!(lv("scoped"), Some((Level::Close, false)));
+        assert_eq!(lv("nodata"), Some((Level::Normal, true)));
+        assert!(fixture("nope", AT).is_none());
     }
 }
