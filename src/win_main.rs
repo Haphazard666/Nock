@@ -287,6 +287,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => a.on_mouse_leave(),
         WM_LBUTTONDOWN => a.on_lbutton_down(lo(lp), hi(lp)),
         WM_LBUTTONUP => a.on_lbutton_up(),
+        // handled after ReleaseCapture returns (it sends this message from inside)
+        WM_CAPTURECHANGED => {
+            let _ = PostMessageW(Some(hwnd), app::WM_FAVLOST, WPARAM(0), LPARAM(0));
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
             let mut p = POINT {
@@ -312,6 +316,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp.0 {
                 2 => a.toggle_tucked(),
                 3 => a.quick_capture(),
+                // Esc, registered only while a Favorites drag runs
+                w if w == app::HK_FAV_ESC as usize => a.fav_cancel(),
                 _ => a.toggle_pinned_open(),
             }
         }
@@ -323,6 +329,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PostQuitMessage(0)
         }
         m if m == app::WM_FRAME => a.on_frame(),
+        m if m == app::WM_FAVLOST => a.on_capture_lost(),
         m if m == media::WM_MEDIA => a.on_media(),
         m if m == radio::WM_RADIO => a.on_radio(),
         m if m == radio::WM_BTDONE => a.on_bt_done(wp.0 != 0),
@@ -611,6 +618,7 @@ mod tests {
             ("update", sys::WM_UPDATE),
             ("mic", sys::WM_MIC),
             ("frame", app::WM_FRAME),
+            ("favorites capture lost", app::WM_FAVLOST),
             ("tuner", crate::tuner::WM_TUNER),
             ("tuner player", crate::tuner::WM_TUNER_PLAY),
             ("tuner network", crate::tuner::WM_TUNER_NET),
@@ -619,6 +627,14 @@ mod tests {
             for (nb, b) in &all[i + 1..] {
                 assert_ne!(a, b, "{na} and {nb} use the same message number");
             }
+        }
+    }
+
+    #[test]
+    fn hotkey_ids_are_all_different() {
+        // 1 = Ctrl+Alt+N, 2 = Ctrl+Alt+H, 3 = Ctrl+Alt+T (registered in main)
+        for id in [1, 2, 3] {
+            assert_ne!(app::HK_FAV_ESC, id, "the Favorites Esc hotkey reuses id {id}");
         }
     }
 }

@@ -16,6 +16,9 @@ const HOVER: Color = Color::white(0.17);
 
 /// How far the page area sits below the top of the open panel (the tab row is above it).
 pub const CONTENT_Y: f32 = 40.0;
+/// Top of the Radio tab's station list (content coordinates) and the row pitch.
+pub const RADIO_LIST_Y: f32 = 88.0;
+pub const RADIO_PITCH: f32 = 29.0;
 
 pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
@@ -1300,7 +1303,7 @@ fn page_radio(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
 
     // ---- the list
-    let list = Rect::new(24.0, 88.0, EXP_W - 48.0, RADIO_ROWS as f32 * 29.0);
+    let list = Rect::new(24.0, RADIO_LIST_Y, EXP_W - 48.0, RADIO_ROWS as f32 * RADIO_PITCH);
     let mid = |l1: &str, l2: &str| {
         g.text(l1, Rect::new(0.0, list.y + 22.0, EXP_W, 22.0), &f.body, T2.fade(ca), Align::Center);
         g.text(l2, Rect::new(0.0, list.y + 46.0, EXP_W, 20.0), &f.small, T3.fade(ca), Align::Center);
@@ -1331,27 +1334,55 @@ fn page_radio(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         }
         return;
     }
-    for row in 0..RADIO_ROWS {
-        let idx = rad.scroll + row;
-        let Some(st) = view.get(idx) else { break };
-        let r = Rect::new(list.x, list.y + row as f32 * 29.0, list.w - 10.0, 27.0);
+    // Favorites rows get a grip and can be dragged into a new order
+    let favs = rad.list == RList::Favs;
+    let dragged = if favs { a.fav_drag_view() } else { None };
+    let slide = if favs { a.fav_slide.as_ref() } else { None };
+    let now_t = std::time::Instant::now();
+    let row_rect = |y: f32| Rect::new(list.x, y, list.w - 10.0, 27.0);
+    // one station row; `lifted` is the row being dragged (drawn last, no hit targets)
+    let draw_row = |hits: &mut Vec<Hit>, idx: usize, st: &crate::tuner::Station, r: Rect, stripe: bool, lifted: bool| {
         let act = Act::RadioPlay(idx);
         let sact = Act::RadioStar(idx);
-        hits.push(Hit { r, act });
+        let gact = Act::RadioGrip(idx);
         let star = Rect::new(r.x + r.w - 32.0, r.y, 30.0, r.h);
-        hits.push(Hit { r: star, act: sact });
+        let grip = Rect::new(r.x, r.y, FAV_GRIP_W, r.h);
+        if !lifted && dragged.is_none() {
+            hits.push(Hit { r, act });
+            hits.push(Hit { r: star, act: sact });
+            if favs {
+                hits.push(Hit { r: grip, act: gact });
+            }
+        }
         let now = rad.is_now(st);
-        let over = hot(a, act) || hot(a, sact);
-        let bg = if now { a.accent.fade(0.18) } else if over { Color::white(0.12) } else if row % 2 == 0 { Color::white(0.05) } else { Color::white(0.0) };
-        g.fill_rrect(r, 10.0, bg.fade(ca));
+        let over = hot(a, act) || hot(a, sact) || hot(a, gact);
+        if lifted {
+            // lifted: a soft shadow under a lighter row with a thin outline (brightness and shape, not hue)
+            g.fill_rrect(Rect::new(r.x + 1.0, r.y + 3.0, r.w, r.h), 10.0, Color(0.0, 0.0, 0.0, 0.45 * ca));
+            g.fill_rrect(r, 10.0, Color(0.16, 0.16, 0.17, ca));
+            g.fill_rrect(r, 10.0, if now { a.accent.fade(0.22 * ca) } else { Color::white(0.10 * ca) });
+            g.stroke_rrect(r, 10.0, Color::white(0.38 * ca), 1.0);
+        } else {
+            let bg = if now { a.accent.fade(0.18) } else if over { Color::white(0.12) } else if stripe { Color::white(0.05) } else { Color::white(0.0) };
+            g.fill_rrect(r, 10.0, bg.fade(ca));
+        }
+        // Favorites: a 2 x 3 dot grip at the far left, dim, brighter on hover or while dragged
+        let dx = if favs { FAV_GRIP_W - 6.0 } else { 0.0 };
+        if favs {
+            let gc = Color::white(if lifted || hot(a, gact) { 0.85 } else if over { 0.45 } else { 0.25 });
+            let (cx, cy) = (grip.cx(), grip.cy());
+            for (ox, oy) in [(-2.5, -4.5), (2.5, -4.5), (-2.5, 0.0), (2.5, 0.0), (-2.5, 4.5), (2.5, 4.5)] {
+                g.fill_circle(cx + ox, cy + oy, 1.4, gc.fade(ca));
+            }
+        }
         // left: level bars on the station playing, a play triangle on the one under the pointer
-        let (gx, gy) = (r.x + 10.0, r.cy());
+        let (gx, gy) = (r.x + 10.0 + dx, r.cy());
         if now {
             live_glyph(g, gx, gy, C_LIVE, ca);
         } else if hot(a, act) {
             g.fill_poly(&[(gx, gy - 5.0), (gx + 8.5, gy), (gx, gy + 5.0)], T1.fade(ca));
         }
-        g.text(&st.name, Rect::new(r.x + 30.0, r.y, r.w - 30.0 - 200.0, r.h), &f.body, T1.fade(ca), Align::Left);
+        g.text(&st.name, Rect::new(r.x + 30.0 + dx, r.y, r.w - 30.0 - dx - 200.0, r.h), &f.body, T1.fade(ca), Align::Left);
         g.text(&st.countrycode, Rect::new(r.x + r.w - 196.0, r.y, 30.0, r.h), &f.tiny, T2.fade(ca), Align::Center);
         g.text(&codec_text(st), Rect::new(r.x + r.w - 160.0, r.y, 124.0, r.h), &f.tiny, T3.fade(ca), Align::Left);
         // a filled star for favorites, an outline for the rest
@@ -1363,9 +1394,38 @@ fn page_radio(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             ('\u{E734}', T3, if over { 1.0 } else { 0.6 })
         };
         g.icon(glyph, star, &f.icon14, col.fade(ca * alpha));
+    };
+    if let Some(sl) = slide {
+        // rows easing between slots (drag, drop or cancel): draw every row at its slot,
+        // clipped to the list so rows moving in or out of view don't spill over
+        let clip = Rect::new(list.x - 2.0, list.y - 1.0, list.w + 4.0, list.h);
+        g.clipped(clip, || {
+            for (k, st) in view.iter().enumerate() {
+                if dragged.is_some_and(|(i, _)| i == k) {
+                    continue;
+                }
+                let y = list.y + (sl.at(k, now_t) - rad.scroll as f32) * RADIO_PITCH;
+                if y <= list.y - RADIO_PITCH || y >= list.y + list.h {
+                    continue;
+                }
+                let stripe = ((sl.to.get(k).copied().unwrap_or(k as f32) - rad.scroll as f32).round() as i32).rem_euclid(2) == 0;
+                draw_row(hits, k, st, row_rect(y), stripe, false);
+            }
+        });
+        if let Some((i, top)) = dragged {
+            if let Some(st) = view.get(i) {
+                draw_row(hits, i, st, row_rect(top), false, true);
+            }
+        }
+    } else {
+        for row in 0..RADIO_ROWS {
+            let idx = rad.scroll + row;
+            let Some(st) = view.get(idx) else { break };
+            draw_row(hits, idx, st, row_rect(list.y + row as f32 * RADIO_PITCH), row % 2 == 0, false);
+        }
     }
     if view.len() > RADIO_ROWS {
-        let track = Rect::new(list.x + list.w - 5.0, list.y, 3.0, RADIO_ROWS as f32 * 29.0 - 2.0);
+        let track = Rect::new(list.x + list.w - 5.0, list.y, 3.0, RADIO_ROWS as f32 * RADIO_PITCH - 2.0);
         g.fill_rrect(track, 1.5, Color::white(0.08 * ca));
         let hgt = (track.h * RADIO_ROWS as f32 / view.len() as f32).max(14.0);
         let yy = track.y + (track.h - hgt) * rad.scroll as f32 / (view.len() - RADIO_ROWS) as f32;

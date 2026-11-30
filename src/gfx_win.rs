@@ -367,6 +367,14 @@ impl Gfx {
         unsafe { self.rt.SetTransform(&base) };
     }
 
+    /// Run `f` with everything it draws clipped to `r` (in the current coordinates).
+    pub fn clipped(&self, r: Rect, f: impl FnOnce()) {
+        let rc = D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
+        unsafe { self.rt.PushAxisAlignedClip(&rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        f();
+        unsafe { self.rt.PopAxisAlignedClip() };
+    }
+
     /// Run `f` with everything it draws moved by (dx, dy).
     pub fn shifted(&self, dx: f32, dy: f32, f: impl FnOnce()) {
         self.with_transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: dx, M32: dy }, f);

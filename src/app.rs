@@ -167,6 +167,26 @@ const RADIO_RESUME_MS: u32 = 15_000;
 const RADIO_RESUME_TICKS: i64 = 10_000_000;
 /// Station rows the Radio tab shows at once.
 pub const RADIO_ROWS: usize = 4;
+/// One-shot, re-armed while a Favorites drag holds the pointer near the list's top or
+/// bottom edge: scroll one row. Only runs during a drag.
+const T_FSCROLL: usize = 27;
+/// Posted when the window loses mouse capture, so a Favorites drag can be cancelled
+/// outside the `WM_CAPTURECHANGED` call (which arrives inside `ReleaseCapture`).
+pub const WM_FAVLOST: u32 = 0x8000 + 16; // WM_APP + 16
+/// Hotkey id for Esc, registered only while a Favorites drag runs (the panel never
+/// takes keyboard focus, so a plain key message would not arrive).
+pub const HK_FAV_ESC: i32 = 4;
+/// Width of the grip at the left of a Favorites row (logical px, full row height).
+pub const FAV_GRIP_W: f32 = 24.0;
+/// The pointer must move more than this (logical px) after pressing a grip to start a drag.
+const FAV_DRAG_PX: f32 = 4.0;
+/// How long the other rows take to slide into place.
+const FAV_SLIDE_S: f32 = 0.12;
+/// Auto-scroll starts this close to the list's top or bottom edge (logical px).
+const FAV_EDGE: f32 = 24.0;
+/// Auto-scroll: ms per row at the edge (or past it) and at the start of the zone.
+const FAV_SCROLL_FAST_MS: u32 = 70;
+const FAV_SCROLL_SLOW_MS: u32 = 320;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -259,6 +279,8 @@ pub enum Act {
     /// play the n-th station of the list shown / star or unstar it
     RadioPlay(usize),
     RadioStar(usize),
+    /// the grip at the left of the n-th Favorites row: press and move to reorder
+    RadioGrip(usize),
     /// the now-playing strip's button: stop, resume, or play the last station again
     RadioToggle,
     /// the list could not be loaded: ask again
@@ -385,6 +407,102 @@ pub struct Hit {
 #[derive(Clone, Copy)]
 enum Drag {
     Seek(Rect),
+    /// reordering Favorites by a row's grip
+    Fav(FavDrag),
+}
+
+/// A Favorites row being dragged. Nothing is reordered until the drop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FavDrag {
+    /// the row's index in the favorites
+    pub from: usize,
+    /// where it lands if dropped now
+    pub to: usize,
+    /// pointer y minus the row's top at the press (window coordinates)
+    pub grab: f32,
+    /// pointer y (window coordinates, logical px)
+    pub y: f32,
+}
+
+/// Favorites rows easing between slots (during a drag, and briefly after the drop or
+/// cancel). Slots are row positions in the whole list; index k is the k-th favorite.
+pub struct FavSlide {
+    pub from: Vec<f32>,
+    pub to: Vec<f32>,
+    pub t0: Instant,
+}
+
+impl FavSlide {
+    /// The slot the k-th row is drawn at now.
+    pub fn at(&self, k: usize, now: Instant) -> f32 {
+        let (Some(a), Some(b)) = (self.from.get(k), self.to.get(k)) else { return k as f32 };
+        a + (b - a) * ease_out(now.saturating_duration_since(self.t0).as_secs_f32() / FAV_SLIDE_S)
+    }
+
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.t0).as_secs_f32() >= FAV_SLIDE_S
+    }
+}
+
+/// Cubic ease-out over 0..1 (clamped).
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Move the item at `i` to index `j` (the others keep their order).
+pub fn move_item<T>(v: &mut Vec<T>, i: usize, j: usize) {
+    if i >= v.len() || i == j {
+        return;
+    }
+    let x = v.remove(i);
+    v.insert(j.min(v.len()), x);
+}
+
+/// A grip press becomes a drag once the pointer has moved more than about 4 px.
+pub fn grip_drag_starts(x0: f32, y0: f32, x: f32, y: f32) -> bool {
+    (x - x0).hypot(y - y0) > FAV_DRAG_PX
+}
+
+/// The slot each of `n` rows takes while the row `from` is dragged to `to`: the others
+/// close up behind it and open a gap at `to` (the dragged row itself gets `to`).
+pub fn fav_slots(n: usize, from: usize, to: usize) -> Vec<f32> {
+    (0..n)
+        .map(|k| {
+            if k == from {
+                return to as f32;
+            }
+            let k2 = if k > from { k - 1 } else { k };
+            (if k2 >= to { k2 + 1 } else { k2 }) as f32
+        })
+        .collect()
+}
+
+/// Top of the dragged row: it follows the pointer, clamped to the rows shown.
+pub fn fav_row_top(pointer_y: f32, grab: f32, list_top: f32, pitch: f32, rows_shown: usize) -> f32 {
+    let max = list_top + rows_shown.saturating_sub(1) as f32 * pitch;
+    (pointer_y - grab).clamp(list_top, max)
+}
+
+/// Where the dragged row lands: the slot nearest its top, counting the rows scrolled away.
+pub fn fav_drop_index(row_top: f32, list_top: f32, pitch: f32, scroll: usize, n: usize) -> usize {
+    let row = ((row_top - list_top) / pitch).round() as isize + scroll as isize;
+    row.clamp(0, n.saturating_sub(1) as isize) as usize
+}
+
+/// Auto-scroll near the list's edges: `Some((down, ms per row))` within `FAV_EDGE` of the
+/// top or bottom (or past it), faster nearer the edge; `None` elsewhere.
+pub fn fav_autoscroll(pointer_y: f32, top: f32, bottom: f32) -> Option<(bool, u32)> {
+    let speed = |d: f32| {
+        let k = (d.max(0.0) / FAV_EDGE).min(1.0);
+        FAV_SCROLL_FAST_MS + ((FAV_SCROLL_SLOW_MS - FAV_SCROLL_FAST_MS) as f32 * k) as u32
+    };
+    if pointer_y < top + FAV_EDGE {
+        Some((false, speed(pointer_y - top)))
+    } else if pointer_y > bottom - FAV_EDGE {
+        Some((true, speed(bottom - pointer_y)))
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------------------------ spring
@@ -511,6 +629,14 @@ pub struct App {
     shelf_auto_open: bool,
     /// pressed a shelf file: (index, x, y); becomes a drag once the pointer moves
     shelf_press: Option<(usize, f32, f32)>,
+    /// pressed a Favorites grip: (index, x, y); becomes a drag after about 4 px, else nothing
+    fav_press: Option<(usize, f32, f32)>,
+    /// Favorites rows sliding (during a drag, and for 120 ms after it ends)
+    pub fav_slide: Option<FavSlide>,
+    /// the Esc hotkey is registered (only during a Favorites drag)
+    fav_esc: bool,
+    /// the auto-scroll timer is armed
+    fav_scroll_on: bool,
     /// our own drag-out is running (no auto-close meanwhile)
     shelf_out: bool,
     pub clip_filter: String,
@@ -698,6 +824,10 @@ impl App {
             shelf_hover: false,
             shelf_auto_open: false,
             shelf_press: None,
+            fav_press: None,
+            fav_slide: None,
+            fav_esc: false,
+            fav_scroll_on: false,
             shelf_out: false,
             clip_filter: String::new(),
             entry_search: false,
@@ -1266,6 +1396,7 @@ impl App {
             T_RADIO => self.on_radio_timeout(),
             T_RSTALL => self.on_radio_stall(),
             T_RNET => self.on_radio_resume_check(),
+            T_FSCROLL => self.on_fav_scroll(),
             T_DOTS => {
                 self.kill_timer(T_DOTS);
                 self.cycle_until = None;
@@ -1351,6 +1482,10 @@ impl App {
     pub fn set_expanded(&mut self, on: bool) {
         if self.expanded == on {
             return;
+        }
+        if !on {
+            self.fav_cancel();
+            self.fav_press = None;
         }
         self.expanded = on;
         if on {
@@ -1767,8 +1902,17 @@ impl App {
                 return;
             }
         }
+        if let Some((i, x0, y0)) = self.fav_press {
+            if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+                self.fav_press = None; // released somewhere we did not see
+            } else if grip_drag_starts(x0, y0, x, y) {
+                self.fav_press = None;
+                self.fav_drag_start(i, y0, y);
+                return;
+            }
+        }
         if self.drag.is_some() {
-            self.apply_drag(x);
+            self.apply_drag(x, y);
             self.render();
             return;
         }
@@ -1848,6 +1992,9 @@ impl App {
             if let Act::ShelfItem(i) = act {
                 // a click opens the file, a drag takes it out: decided on release or move
                 self.shelf_press = Some((i, x, y));
+            } else if let Act::RadioGrip(i) = act {
+                // a grip press plays nothing: it becomes a drag only if the pointer moves
+                self.fav_press = Some((i, x, y));
             } else {
                 self.do_act(act, x);
             }
@@ -1865,11 +2012,14 @@ impl App {
             self.shelf_open(i);
             return;
         }
+        // a grip click without moving: nothing happens
+        self.fav_press = None;
         let Some(d) = self.drag.take() else { return };
         unsafe {
             let _ = ReleaseCapture();
         }
         match d {
+            Drag::Fav(fd) => self.fav_drag_end(fd, true),
             Drag::Seek(_) => {
                 if let Some(f) = self.seek_frac.take() {
                     let (_, dur) = self.mstate.progress(sys::filetime_now());
@@ -1886,11 +2036,12 @@ impl App {
         self.render();
     }
 
-    fn apply_drag(&mut self, x: f32) {
+    fn apply_drag(&mut self, x: f32, y: f32) {
         match self.drag {
             Some(Drag::Seek(r)) => {
                 self.seek_frac = Some(((x - r.x) / r.w).clamp(0.0, 1.0));
             }
+            Some(Drag::Fav(d)) => self.fav_drag_to(d, y),
             None => {}
         }
     }
@@ -1900,7 +2051,157 @@ impl App {
         unsafe {
             SetCapture(self.hwnd);
         }
-        self.apply_drag(x);
+        self.apply_drag(x, self.cursor_y);
+    }
+
+    // ------------------------------------------------ favorites reorder --
+
+    /// Top of the Favorites list in window coordinates (logical px).
+    fn fav_list_top(&self) -> f32 {
+        crate::ui::CONTENT_Y + crate::ui::RADIO_LIST_Y
+    }
+
+    /// Rows the Favorites list shows (at most `RADIO_ROWS`).
+    fn fav_rows_shown(&self) -> usize {
+        self.rad.favs.len().min(RADIO_ROWS)
+    }
+
+    /// The row being dragged and its top in content coordinates, for drawing.
+    pub fn fav_drag_view(&self) -> Option<(usize, f32)> {
+        match self.drag {
+            Some(Drag::Fav(d)) => {
+                let top = fav_row_top(d.y, d.grab, self.fav_list_top(), crate::ui::RADIO_PITCH, self.fav_rows_shown());
+                Some((d.from, top - crate::ui::CONTENT_Y))
+            }
+            _ => None,
+        }
+    }
+
+    /// The pointer moved more than about 4 px with a grip pressed: lift the row.
+    fn fav_drag_start(&mut self, i: usize, y0: f32, y: f32) {
+        if self.page != Page::Radio || self.rad.list != RList::Favs || i >= self.rad.favs.len() || self.drag.is_some() {
+            return;
+        }
+        let pitch = crate::ui::RADIO_PITCH;
+        let row_top = self.fav_list_top() + (i as f32 - self.rad.scroll as f32) * pitch;
+        let n = self.rad.favs.len();
+        let still = fav_slots(n, i, i);
+        let past = Instant::now().checked_sub(std::time::Duration::from_secs(1)).unwrap_or_else(Instant::now);
+        self.fav_slide = Some(FavSlide { from: still.clone(), to: still, t0: past });
+        self.hot = None;
+        self.kill_timer(T_LEAVE);
+        // Esc cancels: the panel never has keyboard focus, so ask for the key itself
+        self.fav_esc = unsafe { RegisterHotKey(Some(self.hwnd), HK_FAV_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32) }.is_ok();
+        let d = FavDrag { from: i, to: i, grab: y0 - row_top, y };
+        self.cursor_y = y;
+        self.start_drag(Drag::Fav(d), self.cursor_x);
+        self.render();
+    }
+
+    /// The pointer moved (or the list scrolled) during a drag: move the row and, when its
+    /// landing place changes, slide the others to open the gap there.
+    fn fav_drag_to(&mut self, mut d: FavDrag, y: f32) {
+        let n = self.rad.favs.len();
+        let (top, pitch) = (self.fav_list_top(), crate::ui::RADIO_PITCH);
+        d.y = y;
+        let row_top = fav_row_top(y, d.grab, top, pitch, self.fav_rows_shown());
+        let to = fav_drop_index(row_top, top, pitch, self.rad.scroll, n);
+        if to != d.to {
+            d.to = to;
+            let now = Instant::now();
+            let from: Vec<f32> = (0..n).map(|k| self.fav_slide.as_ref().map_or(k as f32, |s| s.at(k, now))).collect();
+            self.fav_slide = Some(FavSlide { from, to: fav_slots(n, d.from, to), t0: now });
+            self.retarget(); // the slide runs on the frame clock
+        }
+        self.drag = Some(Drag::Fav(d));
+        self.fav_scroll_sync();
+    }
+
+    /// Arm the auto-scroll timer when the pointer is near an edge and the list can move
+    /// that way; kill it otherwise.
+    fn fav_scroll_sync(&mut self) {
+        let want = match self.drag {
+            Some(Drag::Fav(d)) => {
+                let top = self.fav_list_top();
+                let bottom = top + RADIO_ROWS as f32 * crate::ui::RADIO_PITCH;
+                let max = self.rad.favs.len().saturating_sub(RADIO_ROWS);
+                fav_autoscroll(d.y, top, bottom).filter(|(down, _)| if *down { self.rad.scroll < max } else { self.rad.scroll > 0 })
+            }
+            _ => None,
+        };
+        match want {
+            Some((_, ms)) if !self.fav_scroll_on => {
+                self.set_timer(T_FSCROLL, ms);
+                self.fav_scroll_on = true;
+            }
+            None if self.fav_scroll_on => {
+                self.kill_timer(T_FSCROLL);
+                self.fav_scroll_on = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Auto-scroll tick: one row toward the edge the pointer is at, then re-arm at the
+    /// speed for where the pointer is now (one-shot, so a still pointer keeps its speed).
+    fn on_fav_scroll(&mut self) {
+        self.kill_timer(T_FSCROLL);
+        self.fav_scroll_on = false;
+        let Some(Drag::Fav(d)) = self.drag else { return };
+        let top = self.fav_list_top();
+        let bottom = top + RADIO_ROWS as f32 * crate::ui::RADIO_PITCH;
+        let max = self.rad.favs.len().saturating_sub(RADIO_ROWS);
+        if let Some((down, _)) = fav_autoscroll(d.y, top, bottom) {
+            self.rad.scroll = if down { (self.rad.scroll + 1).min(max) } else { self.rad.scroll.saturating_sub(1) };
+        }
+        self.fav_drag_to(d, d.y);
+        self.render();
+    }
+
+    /// The drag ended: on a drop (`commit`) the row moves and the order is saved at once;
+    /// on a cancel nothing changes. Either way the rows ease into their final places.
+    fn fav_drag_end(&mut self, d: FavDrag, commit: bool) {
+        self.kill_timer(T_FSCROLL);
+        self.fav_scroll_on = false;
+        if std::mem::take(&mut self.fav_esc) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), HK_FAV_ESC);
+            }
+        }
+        let n = self.rad.favs.len();
+        let now = Instant::now();
+        let (top, pitch) = (self.fav_list_top(), crate::ui::RADIO_PITCH);
+        let mut shown: Vec<f32> = (0..n).map(|k| self.fav_slide.as_ref().map_or(k as f32, |s| s.at(k, now))).collect();
+        if d.from < n {
+            // the lifted row eases from where the pointer left it
+            shown[d.from] = (fav_row_top(d.y, d.grab, top, pitch, self.fav_rows_shown()) - top) / pitch + self.rad.scroll as f32;
+        }
+        if fav_commit(&mut self.rad.favs, d, commit) {
+            move_item(&mut shown, d.from, d.to);
+            crate::tuner::save_favorites(&self.rad.favs);
+        }
+        self.fav_slide = Some(FavSlide { from: shown, to: (0..n).map(|k| k as f32).collect(), t0: now });
+        self.retarget();
+    }
+
+    /// Esc or a lost capture during a Favorites drag: put the row back, save nothing.
+    pub fn fav_cancel(&mut self) {
+        let Some(Drag::Fav(d)) = self.drag else { return };
+        self.drag = None;
+        self.mouse_down = false;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        self.fav_drag_end(d, false);
+        self.render();
+    }
+
+    /// `WM_FAVLOST`: the window lost the mouse capture (posted from `WM_CAPTURECHANGED`).
+    /// If a Favorites drag still runs and the capture went elsewhere, cancel it.
+    pub fn on_capture_lost(&mut self) {
+        if matches!(self.drag, Some(Drag::Fav(_))) && unsafe { GetCapture() } != self.hwnd {
+            self.fav_cancel();
+        }
     }
 
     pub fn on_wheel(&mut self, delta: i32, py: i32) {
@@ -1921,6 +2222,8 @@ impl App {
             let i = pages.iter().position(|p| *p == self.page).unwrap_or(0) as i32;
             let n = (i + if delta < 0 { 1 } else { -1 }).clamp(0, pages.len() as i32 - 1);
             self.select_page(pages[n as usize]);
+        } else if self.page == Page::Radio && matches!(self.drag, Some(Drag::Fav(_))) {
+            // the list scrolls by itself at the edges during a drag
         } else if self.page == Page::Radio {
             let max = self.rad.view().len().saturating_sub(RADIO_ROWS);
             self.rad.scroll = if delta < 0 { (self.rad.scroll + 1).min(max) } else { self.rad.scroll.saturating_sub(1) };
@@ -2251,6 +2554,8 @@ impl App {
                     self.radio_star(st);
                 }
             }
+            // a grip press is handled in on_lbutton_down (drag or nothing)
+            Act::RadioGrip(_) => {}
             Act::RadioToggle => match radio_toggle(self.rad.player.is_some(), &self.rad.status) {
                 Toggle::Resume => self.radio_resume(),
                 Toggle::Stop => self.radio_stop(),
@@ -2894,6 +3199,13 @@ impl App {
             *v += (target - *v) * k;
         }
         self.hover.retain(|(a, v)| Some(*a) == hot || *v > 0.02);
+        let now = Instant::now();
+        if self.fav_slide.as_ref().is_some_and(|s| !s.done(now)) {
+            busy = true;
+        } else if self.drag.is_none() && self.fav_slide.is_some() {
+            self.fav_slide = None; // settled after the drop or cancel
+            busy = true; // one more frame draws the rows in their plain places
+        }
         busy || fading || self.hover.iter().any(|(a, v)| if Some(*a) == hot { *v < 0.98 } else { true })
     }
 
@@ -3449,6 +3761,16 @@ struct RStep {
     drop: bool,
 }
 
+/// The end of a Favorites drag: a drop (`commit`) moves the row and returns true (save
+/// it); a cancel, or a drop where it started, leaves the order alone and returns false.
+fn fav_commit<T>(favs: &mut Vec<T>, d: FavDrag, commit: bool) -> bool {
+    if !commit || d.to == d.from || d.from >= favs.len() {
+        return false;
+    }
+    move_item(favs, d.from, d.to);
+    true
+}
+
 /// The radio's playback rules, kept apart from the window so they can be tested:
 /// - Buffering is not an error. After the stream opened, entering Buffering starts the
 ///   15 s stall timer (only on entering, so a repeat does not push it back). Playing,
@@ -3976,6 +4298,7 @@ mod radio_tests {
             ("radio connect", T_RADIO),
             ("radio stall", T_RSTALL),
             ("radio resume", T_RNET),
+            ("favorites auto-scroll", T_FSCROLL),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {
@@ -4158,6 +4481,43 @@ mod preview {
             render(&a, "radio_search");
             a.rad.list = RList::Favs;
             render(&a, "radio_favs");
+            // reorder Favorites: grips at rest, a hovered grip, and mid-drag with the gap open
+            let long: Vec<Station> = (0..12)
+                .map(|i| {
+                    let mut s = list[i % list.len()].clone();
+                    s.name = format!("{} {}", s.name, i + 1);
+                    s.url = format!("https://stream.example/fav{i}");
+                    s
+                })
+                .collect();
+            a.rad.favs = long;
+            a.rad.now = Some(a.rad.favs[2].clone());
+            a.rad.status = RStatus::Playing;
+            a.rad.scroll = 0;
+            render(&a, "radio_favs_grips");
+            a.hot = Some(Act::RadioGrip(1));
+            a.hover = vec![(Act::RadioGrip(1), 1.0)];
+            render(&a, "radio_favs_grip_hover");
+            a.hot = None;
+            a.hover.clear();
+            // row 4 (index 3) lifted and held between rows 1 and 2: the gap opens at index 1
+            let top = crate::ui::CONTENT_Y + crate::ui::RADIO_LIST_Y;
+            let d = FavDrag { from: 3, to: 1, grab: 12.0, y: top + 1.0 * crate::ui::RADIO_PITCH + 6.0 + 12.0 };
+            let settled = Instant::now() - std::time::Duration::from_secs(1);
+            let slots = fav_slots(a.rad.favs.len(), d.from, d.to);
+            a.fav_slide = Some(FavSlide { from: slots.clone(), to: slots, t0: settled });
+            a.drag = Some(Drag::Fav(d));
+            render(&a, "radio_favs_dragging");
+            // the playing station (index 2) lifted near the bottom edge of a scrolled list
+            a.rad.scroll = 5;
+            let d = FavDrag { from: 2, to: 8, grab: 10.0, y: top + 3.0 * crate::ui::RADIO_PITCH + 10.0 };
+            let slots = fav_slots(a.rad.favs.len(), d.from, d.to);
+            a.fav_slide = Some(FavSlide { from: slots.clone(), to: slots, t0: settled });
+            a.drag = Some(Drag::Fav(d));
+            render(&a, "radio_favs_dragging_playing");
+            a.drag = None;
+            a.fav_slide = None;
+            a.rad.scroll = 0;
             // radio=0: the tab row without the Radio tab
             a.cfg.radio = false;
             a.page = Page::Media;
@@ -4929,5 +5289,142 @@ mod glance_tests {
         assert_eq!(day_fraction(8, 59, 9, 18), None);
         assert_eq!(day_fraction(18, 0, 9, 18), None);
         assert_eq!(day_fraction(10, 0, 18, 9), None);
+    }
+}
+
+#[cfg(test)]
+mod fav_reorder_tests {
+    use super::*;
+
+    const TOP: f32 = crate::ui::CONTENT_Y + crate::ui::RADIO_LIST_Y;
+    const P: f32 = crate::ui::RADIO_PITCH;
+
+    #[test]
+    fn move_item_moves_one_and_keeps_the_rest_in_order() {
+        let v0: Vec<u32> = (0..6).collect();
+        let mv = |i, j| {
+            let mut v = v0.clone();
+            move_item(&mut v, i, j);
+            v
+        };
+        assert_eq!(mv(5, 0), [5, 0, 1, 2, 3, 4], "last to first");
+        assert_eq!(mv(0, 5), [1, 2, 3, 4, 5, 0], "first to last");
+        assert_eq!(mv(1, 3), [0, 2, 3, 1, 4, 5], "down");
+        assert_eq!(mv(4, 2), [0, 1, 4, 2, 3, 5], "up");
+        assert_eq!(mv(2, 2), v0, "same place");
+        assert_eq!(mv(9, 0), v0, "out of range: nothing");
+        assert_eq!(mv(0, 99), [1, 2, 3, 4, 5, 0], "past the end lands last");
+    }
+
+    #[test]
+    fn slots_open_a_gap_where_the_row_lands() {
+        assert_eq!(fav_slots(5, 4, 0), [1.0, 2.0, 3.0, 4.0, 0.0]);
+        assert_eq!(fav_slots(5, 0, 4), [4.0, 0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(fav_slots(5, 2, 2), [0.0, 1.0, 2.0, 3.0, 4.0]);
+        // for every move, the slots are a permutation that matches the dropped order
+        for n in 1..7 {
+            for from in 0..n {
+                for to in 0..n {
+                    let slots = fav_slots(n, from, to);
+                    let mut by_slot: Vec<usize> = (0..n).collect();
+                    by_slot.sort_by(|a, b| slots[*a].partial_cmp(&slots[*b]).unwrap());
+                    let mut moved: Vec<usize> = (0..n).collect();
+                    move_item(&mut moved, from, to);
+                    assert_eq!(by_slot, moved, "n {n}, {from} -> {to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drop_index_follows_the_pointer_and_the_scroll() {
+        let n = 12;
+        assert_eq!(fav_drop_index(TOP, TOP, P, 0, n), 0);
+        assert_eq!(fav_drop_index(TOP + 14.0, TOP, P, 0, n), 0, "under half a row: same slot");
+        assert_eq!(fav_drop_index(TOP + 15.0, TOP, P, 0, n), 1, "past half a row: the next");
+        assert_eq!(fav_drop_index(TOP + 2.0 * P, TOP, P, 0, n), 2);
+        // scrolled down 8 rows: the first row shown is the 9th favorite
+        assert_eq!(fav_drop_index(TOP, TOP, P, 8, n), 8);
+        assert_eq!(fav_drop_index(TOP + 3.0 * P, TOP, P, 8, n), 11, "the last row");
+        assert_eq!(fav_drop_index(TOP + 9.0 * P, TOP, P, 8, n), 11, "never past the end");
+        assert_eq!(fav_drop_index(TOP - 5.0 * P, TOP, P, 0, n), 0, "never before the start");
+        // the dragged row follows the pointer but stays on the rows shown
+        assert_eq!(fav_row_top(TOP + 40.0, 10.0, TOP, P, 4), TOP + 30.0);
+        assert_eq!(fav_row_top(0.0, 10.0, TOP, P, 4), TOP, "clamped at the top");
+        assert_eq!(fav_row_top(900.0, 10.0, TOP, P, 4), TOP + 3.0 * P, "clamped at the last row");
+        assert_eq!(fav_row_top(900.0, 10.0, TOP, P, 2), TOP + P, "a short list: its last row");
+    }
+
+    #[test]
+    fn auto_scroll_is_faster_nearer_the_edge() {
+        let (top, bottom) = (TOP, TOP + 4.0 * P);
+        assert_eq!(fav_autoscroll(top + 2.0 * P, top, bottom), None, "the middle doesn't scroll");
+        assert_eq!(fav_autoscroll(top + 24.0, top, bottom), None, "the zone is 24 px");
+        assert_eq!(fav_autoscroll(top, top, bottom), Some((false, 70)), "at the top edge: up, fastest");
+        assert_eq!(fav_autoscroll(top - 40.0, top, bottom), Some((false, 70)), "past the edge: fastest");
+        assert_eq!(fav_autoscroll(bottom, top, bottom), Some((true, 70)), "at the bottom edge: down");
+        assert_eq!(fav_autoscroll(bottom + 50.0, top, bottom), Some((true, 70)));
+        let mut last = 0;
+        for d in [0.0, 6.0, 12.0, 18.0, 23.5] {
+            let (down, ms) = fav_autoscroll(bottom - d, top, bottom).unwrap();
+            assert!(down);
+            assert!(ms > last || d == 0.0, "{d} px from the edge: {ms} ms per row");
+            assert_eq!(fav_autoscroll(top + d, top, bottom), Some((false, ms)), "both edges alike");
+            last = ms;
+        }
+        assert!(last <= 320);
+    }
+
+    #[test]
+    fn a_grip_click_is_not_a_drag() {
+        assert!(!grip_drag_starts(10.0, 10.0, 10.0, 10.0));
+        assert!(!grip_drag_starts(10.0, 10.0, 13.0, 10.0));
+        assert!(!grip_drag_starts(10.0, 10.0, 10.0, 14.0), "exactly 4 px is still a click");
+        assert!(grip_drag_starts(10.0, 10.0, 10.0, 14.5));
+        assert!(grip_drag_starts(10.0, 10.0, 13.0, 13.0), "diagonal, 4.2 px");
+    }
+
+    #[test]
+    fn cancel_keeps_the_order_and_a_drop_moves_the_row() {
+        let d = FavDrag { from: 4, to: 0, grab: 8.0, y: TOP };
+        let mut v: Vec<u32> = (0..6).collect();
+        assert!(!fav_commit(&mut v, d, false), "Esc or a lost capture: nothing to save");
+        assert_eq!(v, [0, 1, 2, 3, 4, 5]);
+        assert!(!fav_commit(&mut v, FavDrag { to: 4, ..d }, true), "dropped where it started");
+        assert_eq!(v, [0, 1, 2, 3, 4, 5]);
+        assert!(!fav_commit(&mut v, FavDrag { from: 9, ..d }, true), "a stale index changes nothing");
+        assert!(fav_commit(&mut v, d, true));
+        assert_eq!(v, [4, 0, 1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn the_playing_marker_moves_with_its_station() {
+        let st = |i: usize| crate::tuner::Station {
+            uuid: format!("u{i}"),
+            name: format!("Station {i}"),
+            url: format!("https://s{i}.example/live"),
+            ..Default::default()
+        };
+        let mut rad = RadioUi { list: RList::Favs, favs: (0..6).map(st).collect(), ..Default::default() };
+        rad.now = Some(st(1));
+        rad.status = RStatus::Playing;
+        assert!(fav_commit(&mut rad.favs, FavDrag { from: 1, to: 5, grab: 0.0, y: 0.0 }, true));
+        let marked: Vec<usize> = rad.view().iter().enumerate().filter(|(_, s)| rad.is_now(s)).map(|(i, _)| i).collect();
+        assert_eq!(marked, [5], "the marker is on the moved row, at its new place");
+        assert_eq!(rad.status, RStatus::Playing, "playback is untouched");
+    }
+
+    #[test]
+    fn rows_slide_in_about_120_ms() {
+        let t0 = Instant::now();
+        let s = FavSlide { from: vec![0.0, 1.0], to: vec![1.0, 0.0], t0 };
+        assert_eq!(s.at(0, t0), 0.0);
+        let mid = s.at(0, t0 + std::time::Duration::from_millis(60));
+        assert!(mid > 0.5 && mid < 1.0, "eased, past half way at half time: {mid}");
+        assert!(!s.done(t0 + std::time::Duration::from_millis(100)));
+        let end = t0 + std::time::Duration::from_millis(120);
+        assert!(s.done(end));
+        assert_eq!((s.at(0, end), s.at(1, end)), (1.0, 0.0));
+        assert_eq!(s.at(7, end), 7.0, "a row the slide doesn't know stays in its plain place");
     }
 }

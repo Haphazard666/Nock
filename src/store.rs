@@ -458,9 +458,23 @@ pub fn load_favorites() -> Vec<Favorite> {
     fs::read_to_string(stations_path()).map(|t| parse_favorites(&t)).unwrap_or_default()
 }
 
+/// Save the favorites. The text goes to a temp file that is then renamed over
+/// stations.txt, so a crash mid-write can't leave a half-written list. Line order is the order.
 #[cfg(any(windows, test))]
 pub fn save_favorites(favs: &[Favorite]) {
-    let _ = fs::write(stations_path(), favorites_text(favs));
+    let _ = write_atomic(&stations_path(), &favorites_text(favs));
+}
+
+/// Write `text` to `<path>.tmp`, then rename it over `path` (the rename replaces the old file).
+#[cfg(any(windows, test))]
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 // --------------------------------------------------------------- clipboard
@@ -717,6 +731,40 @@ Odd flag|https://new.example/d|u4|IT|MP3|96|yes
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].name, "Bad Name Two");
         assert_eq!(back[0].url, "https://a.example/s");
+    }
+
+    #[test]
+    fn a_reordered_list_saves_in_its_new_order_with_all_7_fields() {
+        let mut favs: Vec<Favorite> = (0..5).map(|i| fav(&format!("S{i}"), &format!("https://s{i}.example/a"), 64)).collect();
+        favs[2].hls = true;
+        // S4 dragged to the top: the file's line order is the new order
+        let moved = favs.remove(4);
+        favs.insert(0, moved);
+        let text = favorites_text(&favs);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines.len(), 5);
+        for l in &lines {
+            assert_eq!(l.split('|').count(), 7, "{l}");
+        }
+        let names: Vec<String> = parse_favorites(&text).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["S4", "S0", "S1", "S2", "S3"]);
+        assert!(lines[3].ends_with("|1"), "the HLS flag moved with its station: {}", lines[3]);
+        assert_eq!(parse_favorites(&text), favs);
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_file_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("nock-t7-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("stations.txt");
+        fs::write(&path, "old
+").unwrap();
+        write_atomic(&path, "new order
+").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new order
+");
+        assert!(!dir.join("stations.txt.tmp").exists(), "the temp file is renamed away");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
