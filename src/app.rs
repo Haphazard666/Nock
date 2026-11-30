@@ -1893,14 +1893,7 @@ impl App {
         if !item.enabled {
             return;
         }
-        let key = page_key(p).to_string();
-        if item.shown {
-            self.cfg.tabs_hidden.push(key);
-        } else {
-            self.cfg.tabs_hidden.retain(|k| *k != key);
-        }
-        self.cfg.tabs_hidden = store::parse_tabs_hidden(&self.cfg.tabs_hidden.join(","));
-        store::sync_radio_tab(&mut self.cfg);
+        store::set_tab_hidden(&mut self.cfg, page_key(p), item.shown);
         store::save_config(&self.cfg);
         // the highlight follows the row; a page whose tab was hidden stays open, unhighlighted
         self.snap_tab();

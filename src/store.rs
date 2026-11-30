@@ -163,6 +163,17 @@ pub fn sync_radio_tab(cfg: &mut Config) {
     cfg.radio = !cfg.tabs_hidden.iter().any(|k| k == "radio");
 }
 
+/// Show or hide one tab's button: the list and `radio` change together. (Not
+/// `sync_radio_tab`: that would read the old `radio=0` as a wish to keep Radio hidden.)
+pub fn set_tab_hidden(cfg: &mut Config, key: &str, hidden: bool) {
+    let mut list: Vec<String> = cfg.tabs_hidden.iter().filter(|k| *k != key).cloned().collect();
+    if hidden {
+        list.push(key.to_string());
+    }
+    cfg.tabs_hidden = parse_tabs_hidden(&list.join(","));
+    cfg.radio = !cfg.tabs_hidden.iter().any(|k| k == "radio");
+}
+
 /// `usage_style` as written in config.ini.
 pub fn usage_style_name(s: u8) -> &'static str {
     ["off", "a", "b", "c", "d"].get(s as usize).copied().unwrap_or("a")
@@ -248,16 +259,9 @@ usage_crit=90
 tabs_hidden=usage
 ";
 
-pub fn load_config() -> Config {
-    let path = data_dir().join("config.ini");
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = fs::write(&path, DEFAULT_CONFIG);
-            DEFAULT_CONFIG.to_string()
-        }
-    };
-    let mut cfg = Config {
+/// Every setting at its default.
+fn cfg_defaults() -> Config {
+    Config {
         hover_expand: false,
         eq_animation: true,
         clock_24h: false,
@@ -294,7 +298,19 @@ pub fn load_config() -> Config {
         usage_warn: 70,
         usage_crit: 90,
         tabs_hidden: vec!["usage".to_string()],
+    }
+}
+
+pub fn load_config() -> Config {
+    let path = data_dir().join("config.ini");
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = fs::write(&path, DEFAULT_CONFIG);
+            DEFAULT_CONFIG.to_string()
+        }
     };
+    let mut cfg = cfg_defaults();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') {
@@ -987,6 +1003,29 @@ mod tab_config_tests {
         let path = data_dir().join("config.ini");
         fs::write(&path, text).unwrap();
         load_config()
+    }
+
+    #[test]
+    fn showing_or_hiding_a_tab_keeps_radio_in_step() {
+        let mut c = Config { tabs_hidden: vec!["radio".into(), "games".into()], radio: false, ..load_defaults_for_test() };
+        // Radio back on: the old radio=0 must not hide it again (found in the U3 live run)
+        set_tab_hidden(&mut c, "radio", false);
+        assert_eq!((c.tabs_hidden.clone(), c.radio), (vec!["games".to_string()], true));
+        set_tab_hidden(&mut c, "radio", true);
+        assert_eq!((c.tabs_hidden.clone(), c.radio), (vec!["radio".to_string(), "games".to_string()], false));
+        set_tab_hidden(&mut c, "usage", true);
+        set_tab_hidden(&mut c, "usage", true);
+        assert_eq!(c.tabs_hidden, ["radio", "games", "usage"], "no duplicates, tab order");
+        set_tab_hidden(&mut c, "games", false);
+        assert_eq!(c.tabs_hidden, ["radio", "usage"]);
+        assert!(!c.radio);
+    }
+
+    /// The defaults, without touching any file.
+    fn load_defaults_for_test() -> Config {
+        let mut c = Config { tabs_hidden: Vec::new(), ..cfg_defaults() };
+        c.tabs_hidden = vec!["usage".into()];
+        c
     }
 
     #[test]

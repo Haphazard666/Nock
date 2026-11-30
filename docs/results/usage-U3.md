@@ -2,7 +2,7 @@
 
 Branch `eng/U3-usage-tab`, from `main` at ffac8c1 (U2 merged).
 
-**Summary: the Usage tab, the tray tab picker and both U2 fixes are built. Gate green: 16 new tests, clippy unchanged. Offscreen renders are committed. The live run is only partly done: opening Usage from the chip passed with real data. I stopped the rest because Yuval was using the PC and the run drives the pointer. Still to run live: Refresh, the Tabs menu, "Open usage", opening Usage from its own tab, and ticking tabs while the radio plays. During the run two of my clicks landed on the Claude desktop app (details under "Live run").**
+**Summary: the Usage tab, the tray tab picker and both U2 fixes are built and checked live on a scratch profile. The live run found one bug: Radio's tab couldn't be shown again after hiding it. It is fixed and has a test. Gate green: 17 new tests, clippy unchanged. Renders and live captures are committed. During the first attempt two of my clicks landed on the Claude desktop app (details under "Live run").**
 
 ## A. Usage tab
 
@@ -40,7 +40,8 @@ Branch `eng/U3-usage-tab`, from `main` at ffac8c1 (U2 merged).
     - "full" whenever some tab is greyed.
   - The default row (10 tabs, Usage off) is full, so Usage starts greyed. Hide one tab and there's room.
   - A test checks all 2,048 combinations of tabs: every addition the menu allows still fits the row.
-- **Tray "Tabs" submenu:** one checkbox per tab, in tab order (Radio is listed by name). When full, a separator and a greyed "Hide a tab to add one" line follow. `App::toggle_tab` re-checks the same rules, saves, and redraws.
+- **Tray "Tabs" submenu:** one checkbox per tab, in tab order (Radio is listed by name). When full, a separator and a greyed "Hide a tab to add one" line follow.
+- **`App::toggle_tab`** re-checks the same rules and changes the list and `radio=` together (`store::set_tab_hidden`), then saves and redraws.
 - **Hiding only hides the button.** `App::pages` filters the row and nothing else. A page whose tab is hidden stays open, with no highlight (U2 logic). The bar item and "Open usage" still open Usage with its tab hidden.
 - **Tray "Claude usage" submenu:** "Open usage" (id 106) at the top, then a separator, then the style radio items.
 
@@ -66,10 +67,10 @@ Branch `eng/U3-usage-tab`, from `main` at ffac8c1 (U2 merged).
 ## Gate
 
 - `cargo build --release`: ok, 0 warnings.
-- `cargo test`: **142 passed**, 0 failed, 9 ignored. Before: 126 passed.
-- 16 new tests:
+- `cargo test`: **143 passed**, 0 failed, 9 ignored. Before: 126 passed.
+- 17 new tests:
   - A: meters and states, null reset, forecast shown and hidden, stale hint per reason, titles and names.
-  - B: parse, defaults / round trip / radio sync, capacity, last-tab rule, all-subsets overflow check, page keys.
+  - B: parse, defaults / round trip / radio sync, showing or hiding a tab keeps `radio=` in step (the live-run bug), capacity, last-tab rule, all-subsets overflow check, page keys.
   - C: crit steps, close/normal/d/bars/ring/stale steps, `fit`, the two data-folder guards.
 - `cargo clippy`: the same 25 warnings as `main`. None are in U3 code; the `ui.rs` one is the existing `slider`, which only moved.
 
@@ -78,33 +79,55 @@ Branch `eng/U3-usage-tab`, from `main` at ffac8c1 (U2 merged).
 - `render_panel_usage_tab_{normal,close,crit,stale,notstarted,nodata}`: the tab in each state (debug fixtures, real drawing code).
 - `render_panel_usage_tab_with_its_tab`: Games hidden, Usage ticked; its button sits last in the row, highlighted.
 - `render_bar_narrow_{1600,1520,1440,1400,1366,1280}`: the critical chip shortening step by step.
-- `live_usage_from_chip`: the live tab with real data (5h 24%, weekly 48%, forecast ~83%, four products), opened by clicking the chip.
-- **Not rendered: the Tabs submenu.** It is a native Windows menu, which can't be drawn offscreen. It needs a live capture, which is part of the unfinished live run. Its logic is covered by the `tab_menu` tests.
+- **Live captures (`live_*`)** from the scratch-profile run, with real data. Cropped and masked so only Nock shows.
+  - `live_usage_from_chip`, `live_usage_from_its_tab`, `live_usage_from_tray`: Usage opened three ways.
+  - `live_refresh_off_5s`, `live_refresh_ready`: the button greyed right after a press, and white again after 5 s.
+  - `live_tabs_menu_full`: the default, with Usage greyed and "Hide a tab to add one".
+  - `live_tabs_menu_room`: Games unticked, so Usage can be ticked.
+  - `live_tabs_menu_usage_on`: Usage ticked, so the row is full again and Games is greyed.
+  - `live_tabs_menu_radio_off`: Radio unticked while playing.
+  - `live_claude_usage_menu_open_usage`: "Open usage" above the style items.
+  - `live_radio_playing_tab_hidden`, `live_radio_playing_after_toggles`, `live_pill_playing_after_toggles`: the radio kept playing.
+- The Tabs submenu is a native Windows menu, so it can only be captured live, not rendered offscreen.
 
-## Live run (partial)
+## Live run (scratch profile, with Yuval's OK)
 
-- **Setup:**
-  - Stopped Yuval's Nock at 15:24.
-  - Ran the release build on a scratch profile: copies of his `config.ini` (calendar link blanked) and `stations.txt`, with usage and radio traces on.
-- **Passed:**
-  - Start-up wrote `tabs_hidden=usage` into the copy.
-  - The first fetch worked.
-  - **Clicking the chip opened the Usage tab**, laid out as rendered, with real data.
-- **Stopped:**
-  - The panel auto-closed (the existing "close when the pointer leaves" setting), because the pointer was still on the chip.
-  - **My next two clicks, meant for Refresh, landed on the Claude desktop app** and opened its session popover, which has a "Remote Control" switch. The session reports Remote Control **off** now. I can't tell whether it was off before, which is likely as it's the default, or whether my second click turned it off. It can't have turned it on. I left it alone.
-  - Since then the click helper refuses to click any window that isn't Nock's.
-  - Right after, Windows Terminal was in front and a Snipping Tool window was over the panel's spot. That suggests Yuval was using the PC, so I stopped driving the pointer.
-- **Restored:** stopped the test build and started `%LOCALAPPDATA%\Programs\Nock\nock.exe` (pid 93284). His `config.ini` (`5570BEE284DA`) and `stations.txt` (`B09DEB2E68D3`) are unchanged.
-- **Still to run live** (about 5 minutes, with the mouse left alone):
-  - Refresh and its 5 s lock.
-  - Tray "Open usage".
-  - Ticking Usage in the Tabs menu (after unticking a tab) and opening Usage from its own tab.
-  - Ticking and unticking tabs while the radio plays.
-  - Captures of the Tabs submenu, full and with room.
+Run on `target\release\nock.exe` with `APPDATA` on a scratch folder holding copies of Yuval's `config.ini` (calendar link blanked) and `stations.txt`, with usage and radio traces on.
+
+### First attempt (15:24, stopped)
+
+- **Opening from the chip passed:** start-up wrote `tabs_hidden=usage` into the copy, the first fetch worked, and the click opened Usage with real data.
+- **Then my next two clicks, meant for Refresh, landed on the Claude desktop app.** The panel had auto-closed (the existing "close when the pointer leaves" setting). The clicks opened the app's session popover, which has a "Remote Control" switch.
+  - The session reports Remote Control **off**. It was probably off before, as that's the default, but I can't rule out that my second click turned it off. It can't have turned it on. I left it alone.
+  - **Since then the click helper refuses to click any window that isn't Nock's** (it checks the window under the pointer first).
+- Windows Terminal then came to the front, which looked like Yuval was using the PC, so I stopped and restored his Nock.
+
+### Second attempt (Yuval OK'd it; every step passed)
+
+| Check | Result |
+|---|---|
+| Refresh | Click → fetch (1 → 2). Second click within 5 s → nothing, button greyed. After 5 s it is white again; a click → fetch (→ 3). |
+| Tabs menu, default | All ten ticked, Usage greyed, "Hide a tab to add one" greyed at the bottom. |
+| Untick Games | `tabs_hidden=games,usage`. The menu now has room: Usage enabled, no hint line. |
+| Tick Usage | `tabs_hidden=games`. The Usage button appears last in the row. The menu is full again: Games greyed, hint back. |
+| Open from its tab | Media tab, then the Usage tab: the Usage page with its button highlighted. |
+| Tray "Open usage" | With the panel closed: opens the panel on Usage. |
+| Radio while ticking tabs | Played Glglz (trace: Opening → Buffering → Playing). Unticked Radio: `radio=0`, `tabs_hidden=radio,games`. No radio trace event (no stop, no state change). The pill kept showing the station with its equaliser. Opening the panel showed the Radio page still playing, with no highlight and no Radio button. |
+| **Tick Radio again** | **Failed at first:** the config stayed `radio=0`. |
+
+**The bug and the fix:**
+- `toggle_tab` removed "radio" from the list, then called `sync_radio_tab`. That function treats the old `radio=0` as a wish to keep Radio hidden, so it put "radio" straight back. The union rule is only right when loading config.
+- Now `store::set_tab_hidden` sets the list and `radio=` together, and has a unit test for exactly this case.
+- Rebuilt and re-ran: ticking Radio back gives `radio=1`, `tabs_hidden=games`. Then, while a station played, untick → `radio=0` and tick → `radio=1`, with **zero** radio trace events in between. The Radio page showed "Playing" with its button back and highlighted.
+- Then I stopped the stream (trace: player closed).
+
+### Restored
+
+- Stopped the test build and started `%LOCALAPPDATA%\Programs\Nock\nock.exe` (pid 91792).
+- Yuval's `config.ini` (`5570BEE284DA`) and `stations.txt` (`B09DEB2E68D3`) are unchanged.
+- The Start Menu shortcut wasn't touched by the test build (its path is under the scratch `APPDATA`).
 
 ## Untested / known limits
 
-- Everything in "Still to run live" above.
 - More than 3 limits on a real account: the compact meter layout is only exercised by code, not by a fixture render.
 - Light theme: the panel is always dark (existing design), so it doesn't apply to the tab. The tray menus follow Windows.
