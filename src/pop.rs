@@ -529,19 +529,20 @@ impl App {
         match kind {
             // only ever shown as the hover tooltip
             BarAct::Usage => {
-                use crate::usage::{countdown, level, local_day_time, stale_text, updated_text, Level};
-                let off = crate::cal::now().1;
+                use crate::usage::{countdown, level, local_day_time, local_offset_at, stale_text, updated_text, Level};
                 let now = usage_now;
+                // secondary text: the theme's 50% black is only 3.5:1 on the light surface
+                let t2 = if light { Color(0.07, 0.07, 0.08, 0.66) } else { th.t2 };
                 let plan = usage_snap.as_ref().and_then(|s| s.plan.clone()).unwrap_or_default();
                 let yy = y;
                 ops.push(Box::new(move |g, _h, _| {
                     g.text("Claude usage", Rect::new(16.0, yy, 150.0, 24.0), &g.fonts.menu, th.t1, Align::Left);
-                    g.text(&plan, Rect::new(w - 16.0 - 100.0, yy, 100.0, 24.0), &g.fonts.small, th.t2, Align::Right);
+                    g.text(&plan, Rect::new(w - 16.0 - 100.0, yy, 100.0, 24.0), &g.fonts.small, t2, Align::Right);
                 }));
                 y += 30.0;
-                match &usage_snap {
+                match usage_snap.as_ref().filter(|s| !s.limits.is_empty()) {
                     None => {
-                        ops.push(note("No usage data yet".into(), y, th.t2));
+                        ops.push(note("No usage data yet".into(), y, t2));
                         y += 24.0;
                     }
                     Some(s) => {
@@ -553,25 +554,25 @@ impl App {
                             let when = match l.resets_at {
                                 None => "not started".to_string(),
                                 Some(r) if r <= now => "resetting...".to_string(),
-                                Some(r) => format!("{} \u{00B7} {}", countdown(r, now), local_day_time(r, off)),
+                                Some(r) => format!("{} \u{00B7} {}", countdown(r, now), local_day_time(r, local_offset_at(r))),
                             };
                             let yy = y;
                             ops.push(Box::new(move |g, _h, _| {
                                 g.text(&name, Rect::new(16.0, yy, 84.0, 22.0), &g.fonts.small, th.t1, Align::Left);
                                 g.text(&pct, Rect::new(96.0, yy, 50.0, 22.0), &g.fonts.small, th.t1, Align::Right);
-                                g.text(&when, Rect::new(152.0, yy, w - 168.0, 22.0), &g.fonts.small, th.t2, Align::Right);
+                                g.text(&when, Rect::new(152.0, yy, w - 168.0, 22.0), &g.fonts.small, t2, Align::Right);
                             }));
                             y += 22.0;
                         }
                         y += 5.0;
                         ops.push(line(y));
                         y += 6.0;
-                        ops.push(note(updated_text(s.fetched_at, now), y, th.t2));
+                        ops.push(note(updated_text(s.fetched_at, now), y, t2));
                         y += 22.0;
                     }
                 }
                 if let Some(r) = usage_stale {
-                    ops.push(note(format!("? {}", stale_text(r)), y, th.t2));
+                    ops.push(note(format!("? {}", stale_text(r)), y, t2));
                     y += 22.0;
                 }
                 y += 6.0;

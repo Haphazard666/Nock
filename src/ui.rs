@@ -848,7 +848,7 @@ fn two_lines(g: &Gfx, s: &str, f: &Font, w: f32) -> Vec<String> {
 /// The Usage tab: one meter per limit (left), this week by product, the stale hint and the
 /// refresh button (right / bottom). Reads `a.usage` only.
 fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
-    use crate::usage::{meters, stale_hint, tab_title, updated_text, Level};
+    use crate::usage::{meters, shown_products, stale_hint, tab_title, updated_text, Level};
     let g = &a.gfx;
     let f = &g.fonts;
     let now = crate::usage::now_utc();
@@ -866,13 +866,14 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.text(&updated_text(s.fetched_at, now), Rect::new(EXP_W - 24.0 - 220.0, 0.0, 220.0, 20.0), &f.tiny, T2.fade(ca), Align::Right);
     }
 
-    match snap {
+    // an answer with no limits in it reads the same as no answer yet
+    match snap.filter(|s| !s.limits.is_empty()) {
         None => {
             let msg = if a.usage.error.is_some() { "No usage data yet" } else { "Loading usage\u{2026}" };
             g.text(msg, Rect::new(l, 40.0, lw, 22.0), &f.small, T2.fade(ca), Align::Left);
         }
         Some(s) => {
-            let ms = meters(s, a.cfg.usage_warn, a.cfg.usage_crit, now, crate::cal::now().1);
+            let ms = meters(s, a.cfg.usage_warn, a.cfg.usage_crit, now, crate::usage::local_offset_at);
             let has_forecast = ms.iter().any(|m| m.forecast.is_some());
             let top = 21.0;
             let bottom = 167.0 - if has_forecast { 14.0 } else { 0.0 };
@@ -917,17 +918,20 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
                 }
             }
             if shown < ms.len() {
-                g.text(&format!("+{} more", ms.len() - shown), Rect::new(l, y, lw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+                g.text(&format!("+{} more", ms.len() - shown), Rect::new(l, y, lw, 14.0), &f.tiny, T2.fade(ca), Align::Left);
             }
             // legend
             let ly = 168.0;
             g.fill_rrect(Rect::new(l + 1.0, ly + 1.0, 2.0, 12.0), 1.0, U_TICK.fade(ca));
-            g.text("white tick = where an even pace would put you", Rect::new(l + 10.0, ly, lw - 10.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+            g.text("white tick = where an even pace would put you", Rect::new(l + 10.0, ly, lw - 10.0, 14.0), &f.tiny, T2.fade(ca), Align::Left);
 
-            // this week by product
-            g.text("This week by product", Rect::new(rx, 24.0, rw, 18.0), &f.small, T1.fade(ca), Align::Left);
+            // this week by product: rows at 0% are left out, and the section when all are
+            let products = shown_products(s);
+            if !products.is_empty() {
+                g.text("This week by product", Rect::new(rx, 24.0, rw, 18.0), &f.small, T1.fade(ca), Align::Left);
+            }
             let mut py = 46.0;
-            for p in s.products.iter().take(4) {
+            for p in products.iter().take(4) {
                 g.text(&p.name, Rect::new(rx, py, rw - 44.0, 14.0), &f.tiny, T2.fade(ca), Align::Left);
                 g.text(&format!("{:.0}%", p.percent), Rect::new(rx + rw - 44.0, py, 44.0, 14.0), &f.tiny, num.fade(ca), Align::Right);
                 let tr = Rect::new(rx, py + 16.0, rw, 4.0);
@@ -937,9 +941,6 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
                     g.fill_rrect(Rect::new(rx, py + 16.0, (rw * frac).max(4.0), 4.0), 2.0, U_PRODUCT.fade(dim * ca));
                 }
                 py += 23.0;
-            }
-            if s.products.is_empty() {
-                g.text("No split from the server", Rect::new(rx, py, rw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
             }
         }
     }
@@ -953,7 +954,7 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
 
     // footer: source and the refresh button (off for 5 s after a click)
-    g.text("Source: claude.ai account \u{00B7} every 2 min", Rect::new(l, 182.0, 360.0, 18.0), &f.tiny, T3.fade(ca), Align::Left);
+    g.text("Source: claude.ai account \u{00B7} every 2 min", Rect::new(l, 182.0, 360.0, 18.0), &f.tiny, T2.fade(ca), Align::Left);
     let btn = Rect::new(EXP_W - 24.0 - 76.0, 179.0, 76.0, 24.0);
     let ready = a.usage_refresh_ready();
     if ready {

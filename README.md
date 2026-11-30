@@ -131,6 +131,9 @@ The pill itself reacts: it squishes when you click it, does a quick squash-and-s
   - *Slicer*: swipe the mouse fast through flying fruit, avoid the bombs.
   - *Viking Run*: click to jump, click again in the air to double jump, hold to jump higher.
 - **Power**: Lock, Sleep, Restart and Shut down. Restart and Shut down ask for a second click within a few seconds.
+- **Usage**: your Claude plan usage. See [Claude usage](#claude-usage). Its button is off by default; click the usage item on the top bar, or turn the button on in the tray's *Tabs* menu.
+
+**Choosing tabs:** the tray's *Tabs* menu has a checkbox per tab. Hiding a tab only hides its button: the feature keeps working (a station keeps playing with the Radio button hidden). The row only has room for so many buttons, so when it is full the unticked ones are greyed out ("Hide a tab to add one"). The last button can't be hidden.
 
 ## Radio
 
@@ -143,6 +146,21 @@ The Radio tab plays internet radio stations from any country. The station list c
 Click a station to play it, click it again (or the button in the strip at the top) to stop. The strip shows what is playing and whether it is connecting, buffering or paused, or a short reason when a stream fails. The station shows up in the Windows media flyout and on Nock's Media tab like any other player, and pausing it there pauses it here. Use the Windows volume to make it louder or quieter.
 
 **Network:** the Radio tab only goes online when you do something: opening the tab loads the Top list (once per run), a search asks the directory, and pressing play opens the stream (and tells the directory it was played, as Radio Browser asks). Nothing is fetched at start-up or in the background, and once you press stop no player is left running. `radio=0` in `config.ini` hides the tab altogether.
+
+## Claude usage
+
+Nock shows how much of your Claude plan you have used, next to CPU / RAM on the top bar, with the full picture on the Usage tab.
+
+- **On the bar:** the 5-hour and weekly percentages. Four styles in the tray's *Claude usage* menu: *Text* ("5h 29% · Wk 41%", the default), *Mini bars*, *Ring* (the limit closest to running out), and *Only when close* (hidden until a limit reaches the warning level). At the warning level it turns amber with ▲; at the critical level it becomes one amber chip, "! 5h 93% · resets in 20m". Grey italic with "?" means the numbers may be out of date. Colours are blue and amber plus a symbol, never red or green. On a narrow screen it shortens step by step ("! 5h 93% · 20m", "! 5h 93%", "! 93%") rather than pushing anything else off.
+- **Hover** for every limit with its percentage and when it resets, in your local time. **Click** to open the Usage tab.
+- **Usage tab:** one meter per limit (5-hour, weekly across all models, and any per-model weekly limit), each with a white tick where an even pace would put you and the time it resets. Under the weekly meter, where you end the week at the current pace. Then this week split by product (Claude Code, Cowork, ...) and a Refresh button.
+- **Tray:** *Claude usage* → *Open usage*, and the style (*Off* hides it and stops all fetching). *Tabs* → *Usage* puts its button in the tab row.
+
+**Where the data comes from:** your Claude account's own usage figures, the same as on claude.ai, for every device and app on the account. Nock asks for them every 2 minutes while the item is on, plus when you press Refresh, and backs off when the server says it is busy.
+
+**It needs Claude Code signed in on this PC.** Nock reads the sign-in Claude Code keeps in `%USERPROFILE%\.claude\.credentials.json`, **read-only**. The token is read by the small script that makes the request; it never shows up in a command line, a log or Nock's settings, and Nock **never refreshes it**: Claude Code keeps it fresh. If it has expired (Claude Code hasn't run for a while), Nock keeps showing the last numbers, marked as out of date, until Claude Code runs again.
+
+Settings in `config.ini`: `usage_style` (`off`, `a` text, `b` mini bars, `c` ring, `d` only when close), `usage_warn` and `usage_crit` (the percentages where it turns amber and critical, 70 and 90 by default), and `tabs_hidden` (the tab buttons hidden from the row, `usage` by default).
 
 ## Top bar
 
@@ -261,7 +279,7 @@ The exe carries its own icon and file details (`assets/notch.ico`, embedded by `
 
 Everything is in `%APPDATA%\Nock\` (tray → *Open settings folder*). Most settings are in the tray menu; `config.ini` holds them too:
 
-- `config.ini`: `hover_expand` (open on hover instead of click), `eq_animation` (animate the equaliser bars), `clock_24h`, `reserve_space` (keep a thin strip at the top so maximised windows sit below the notch), `top_bar`, `buddy`, `scenes`, `scene_min`, `stats` (CPU/RAM on the bar), `clock_style` (0 digital, 1 analog, 2 binary, 3 until Friday), `water_min` and `eye_min` (minutes between reminders, 0 = off), `auto_break`, `start_menu` (the Start menu shortcut), `fs_hide` (hide while a full-screen app or game is in front; also in the tray as *Hide in full-screen apps*), `auto_hide` (stay hidden until the pointer touches the top-centre edge; tray: *Auto-hide*), `smart_hide` (fade out while a window covers the notch; tray: *Fade out when a window covers it*), `smart` (the hints above), `calendar_url` (your calendar link, empty = off), `auto_close` (close the open panel when the pointer leaves it or another window comes to the front; tray: *Close the panel when the pointer leaves*), and `radio` (1 shows the [Radio](#radio) tab, the default; 0 hides it).
+- `config.ini`: `hover_expand` (open on hover instead of click), `eq_animation` (animate the equaliser bars), `clock_24h`, `reserve_space` (keep a thin strip at the top so maximised windows sit below the notch), `top_bar`, `buddy`, `scenes`, `scene_min`, `stats` (CPU/RAM on the bar), `clock_style` (0 digital, 1 analog, 2 binary, 3 until Friday), `water_min` and `eye_min` (minutes between reminders, 0 = off), `auto_break`, `start_menu` (the Start menu shortcut), `fs_hide` (hide while a full-screen app or game is in front; also in the tray as *Hide in full-screen apps*), `auto_hide` (stay hidden until the pointer touches the top-centre edge; tray: *Auto-hide*), `smart_hide` (fade out while a window covers the notch; tray: *Fade out when a window covers it*), `smart` (the hints above), `calendar_url` (your calendar link, empty = off), `auto_close` (close the open panel when the pointer leaves it or another window comes to the front; tray: *Close the panel when the pointer leaves*), `radio` (1 shows the [Radio](#radio) tab, the default; 0 hides it), `tabs_hidden` (tab buttons hidden from the row, comma-separated: `media, radio, controls, today, stats, clipboard, shelf, apps, games, power, usage`; `usage` by default; also in the tray as *Tabs*), and the [Claude usage](#claude-usage) keys `usage_style`, `usage_warn` and `usage_crit`.
 - Idle notch keys in `config.ini`: `idle_glance` (0 off, 1 tasks left, 2 focus today, 3 CPU and RAM, 4 next meeting), `idle_focus_bar`, `idle_meeting_hours`, `day_line`, `day_start`, `day_end` and `idle_cycle`, `state_dot` and `peek` (see [Idle notch](#idle-notch)).
 - `apps.txt`: pinned launcher entries, one per line: `Name|target|optional arguments`. The Apps tab edits it for you (+ and ×), but you can edit it by hand too: the target can be an exe, folder, URL or `ms-settings:` link. After editing, use tray → *Reload pinned apps*.
 - `stations.txt`: your favorite radio stations, one per line: `name|stream url|station id|country|codec|bitrate|hls`. The Radio tab's star edits it.
