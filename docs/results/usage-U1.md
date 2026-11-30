@@ -2,7 +2,7 @@
 
 Branch `eng/U1-usage-data`, from `main` at c841011 (U0 merged). No UI changes.
 
-**Summary: Nock now fetches Claude plan usage every 2 minutes with an honest `Nock/0.13.0` User-Agent. The server accepted it (200). Nock parses every `limits[]` entry, the per-product split and the plan, keeps the last good data when a fetch fails, and exposes it as `App.usage` for U2/U3. The gate is green: 21 new tests, clippy unchanged. A live end-to-end run logged the expected line with no secrets. Nothing visible changed.**
+**Summary: Nock now fetches Claude plan usage every 2 minutes with an honest `Nock/0.13.0` User-Agent. The server accepted it (200). Nock parses every `limits[]` entry, the per-product split and the plan, keeps the last good data when a fetch fails, and exposes it as `App.usage` for U2/U3. The gate is green: 21 new tests, clippy unchanged. A full app run (start-up fetch plus timer polls, including a real 5-hour reset) logged the expected lines with no secrets. Idle CPU and threads are at the T7 baseline. Nothing visible changed.**
 
 ## Gate step: honest headers
 
@@ -99,6 +99,35 @@ No new crates, no new Cargo features, no new long-lived threads.
 - The trace file was checked for `sk-ant`, `bearer`, `accessToken` and `refresh`: 0 hits.
 - End to end it took 1.71 s.
 
+## Full app run (with Yuval's OK)
+
+- **Setup:**
+  - Stopped Yuval's installed Nock (pid 88320) at 14:26.
+  - Ran `target\release\nock.exe` with `APPDATA` pointed at a scratch folder. Nock's config and Start Menu shortcut both follow `APPDATA`, so his real files were not touched.
+  - The scratch folder held a copy of his `config.ini` (no usage keys, calendar link blanked) and `NOCK_USAGE_TRACE` was set.
+  - It ran for about 4 minutes.
+- **Config write-back:** on start, `usage_style=a`, `usage_warn=70` and `usage_crit=90` were added to the copied config with their comments.
+- **Start-up fetch, then the timer** (`sync_usage` → `WM_USAGE` → `on_usage`):
+  ```
+  1796041572 ok plan=Max 5x | 5-hour 36% resets Mon 14:30 (in 3m) forecast 36% | Weekly 42% resets Thu 14:00 (in 2d 23h) forecast 73% | Fable 4% resets Thu 14:00 (in 2d 23h) forecast 7% | products: Claude Code 20%, Chats 0%, Cowork 80%, Other 0%
+  1796041691 ok plan=Max 5x | 5-hour 36% resets Mon 14:29 (in 1m) ... | products: Claude Code 21%, Chats 0%, Cowork 79%, Other 0%
+  1796041811 ok plan=Max 5x | 5-hour 0% no reset | Weekly 42% resets Thu 13:59 (in 2d 23h) ...
+  ```
+  - The polls came 119 s and 120 s apart.
+  - The trace has no secrets.
+- **Real reset seen.** The third poll came right after the 5-hour window reset at 14:30. The server then reports the 5-hour limit as **0% with `resets_at: null`**: a fresh window has no reset time until usage starts. The parser keeps it (`resets_at: None`) and the countdown and forecast helpers return nothing for it. **U2 must handle a limit with no reset time.**
+- **Threads:** 46 once settled, the same as T7's baseline (46 to 47). 51 at one moment in the first minute.
+- **Idle CPU** (`TotalProcessorTime`, 15 s windows, panel closed):
+  - 1.25%, 0.73%, 1.67%, and 4.79% for the window that crossed the 14:30 minute tick and a poll.
+  - First minute after start: 3.7% over 20 s.
+  - This is within T7's measured baseline for this profile (0.2 to 5.1%, with 3 to 5% in the first minute).
+  - Nock's own share of a poll is one thread start and a parse. The ~0.4 s of PowerShell CPU is in a separate process.
+- **Nothing visible changed:** no code path draws from `App.usage` yet. I did not screenshot it.
+- **Restored:** stopped the test build and started `%LOCALAPPDATA%\Programs\Nock\nock.exe` again (pid 93856, 14:30:23).
+  - Yuval's `config.ini` is unchanged: last written 2026-11-27, no usage keys.
+  - The Start Menu shortcut was rewritten by the installed Nock itself at its own start, as on every launch, and points to the install path.
+  - Downtime was about 4 minutes.
+
 ## Measured
 
 - **CPU per poll:** 344 to 422 ms CPU (3 runs), 610 to 700 ms wall, almost all PowerShell start-up. At one poll per 2 min that is about 0.3% of one core on average, about 11 s of CPU an hour.
@@ -108,12 +137,7 @@ No new crates, no new Cargo features, no new long-lived threads.
 
 ## Not tested / known limits
 
-- **The app itself was not run.** A second Nock exits at once, because Yuval's installed Nock holds the single-instance mutex. A test run would also rewrite his Start Menu shortcut to point at the test exe. These parts aren't covered live:
-  - the timer → `WM_USAGE` → `on_usage` path
-  - the startup `sync_usage`
-  - the config write-back on first start
-
-  The live test covers the same code below that: `fetch` thread, script, parse, `apply`, trace. The message and timer ids are covered by the uniqueness tests. A full app run needs Yuval's OK to stop his Nock for about 5 minutes.
+- **The app ran on a scratch profile, not Yuval's own.** That was deliberate, to keep his files untouched. The U1 build is not installed as his daily Nock.
 - **First start writes the new keys** (`usage_style`, `usage_warn`, `usage_crit`) into `%APPDATA%\Nock\config.ini`, like any new key. This isn't visible in the UI.
 - **Not reproduced live:** 401, 429 with `Retry-After`, 5xx, and an expired or missing credentials file. They are covered by unit tests on the script's output lines, not against the server. The `Retry-After` value comes from Windows PowerShell's `HttpWebResponse` headers; only the seconds form is read, and an HTTP-date falls back to doubling.
 - **Local time uses this PC's current UTC offset** (as `cal.rs` does). A reset that falls after a daylight-saving change, at most 7 days ahead, would show one hour off until the change happens.
