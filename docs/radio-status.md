@@ -4,7 +4,7 @@ Last updated: 2026-11-30. Owner: PM.
 
 ## Where things stand
 
-- Fork: https://github.com/Haphazard666/Nock, main at the T6 merge. Spec v1.9, tasks T0 to T4c and T6 done, T7 (Favorites drag and drop) next.
+- Fork: https://github.com/Haphazard666/Nock, main at the T6 merge. Spec v1.9, tasks T0 to T4c, T6 and T7 done.
 - Yuval runs this build daily: `%LOCALAPPDATA%\Programs\Nock\nock.exe`, with the 0.13 backup next to it as `nock.exe.bak-0.13`.
 - Upstream proposal: https://github.com/Akhilesh-Varute/Nock/issues/62, posted 2026-11-28, waiting for the author's reply. Upstream main had not moved since the fork (00685fb).
 
@@ -19,16 +19,18 @@ Last updated: 2026-11-30. Owner: PM.
 | T4b | "No network" from the Windows network event, live streams show no duration in the Media card |
 | T4c | One automatic restart if audio doesn't resume after the network returns |
 | T6 | Play/pause on the collapsed pill for any media, kept out of hover_expand |
+| T7 | Reorder Favorites by dragging a grip: rows slide, edge auto-scroll, Esc cancels, atomic save |
 
 ## Open items
 
 1. **T5, upstream PR:** shape it to the author's answer on issue #62 (on by default or opt-in; one PR or split). Build it from upstream main and leave out CLAUDE.md, the radio-spec/tasks/status docs and docs/results.
 2. **Only covered by unit tests:** the auto-restart path ("Reconnecting..."), Stop during a reconnect, a network drop during connect.
-3. **Untested:** Ethernet, VPN or captive portal, a second monitor, the pill at other DPI or with the top bar on, Radio Browser mirror fallback (only de1 is live).
-4. **Known v1 gap:** a station that goes silent while the player still reports Playing isn't detected.
-5. **Upstream candidates outside the radio:** the equaliser animation costs about 4% of one core while any media plays.
-6. **Ideas for v2:** song titles from the stream (ICY), recently played, sleep timer, country picker.
-7. **Tooling:** gh isn't installed on the PC, so the Engineer opens PRs through Composio's GitHub connection, or the PM merges straight from the branch.
+3. **T7 notes:** Esc is a global hotkey only while a drag runs (the panel never takes keyboard focus). Untested live: Alt+Tab or panel collapse mid-drag (same cancel code as Esc).
+4. **Untested:** Ethernet, VPN or captive portal, a second monitor, the pill at other DPI or with the top bar on, Radio Browser mirror fallback (only de1 is live).
+5. **Known v1 gap:** a station that goes silent while the player still reports Playing isn't detected.
+6. **Upstream candidates outside the radio:** the equaliser animation costs about 4% of one core while any media plays.
+7. **Ideas for v2:** song titles from the stream (ICY), recently played, sleep timer, country picker.
+8. **Tooling:** gh isn't installed on the PC, so the Engineer opens PRs through Composio's GitHub connection, or the PM merges straight from the branch.
 
 ## How to resume
 
