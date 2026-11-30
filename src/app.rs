@@ -170,6 +170,8 @@ pub const RADIO_ROWS: usize = 4;
 /// One-shot, re-armed while a Favorites drag holds the pointer near the list's top or
 /// bottom edge: scroll one row. Only runs during a drag.
 const T_FSCROLL: usize = 27;
+/// Repeating, every `usage::POLL_MS` while `usage_style` isn't off: fetch the Claude plan usage.
+const T_USAGE: usize = 28;
 /// Posted when the window loses mouse capture, so a Favorites drag can be cancelled
 /// outside the `WM_CAPTURECHANGED` call (which arrives inside `ReleaseCapture`).
 pub const WM_FAVLOST: u32 = 0x8000 + 16; // WM_APP + 16
@@ -596,6 +598,8 @@ pub struct App {
     /// CPU and memory percent for the top bar (when enabled)
     pub stats: Option<(u32, u32)>,
     cpu_prev: (u64, u64),
+    /// Claude plan usage: the last good snapshot and its staleness. The UI only reads it.
+    pub usage: crate::usage::Usage,
     pub seek_frac: Option<f32>,
     tracking: bool,
 
@@ -801,6 +805,7 @@ impl App {
             hot: None,
             drag: None,
             stats: None,
+            usage: Default::default(),
             cpu_prev: (0, 0),
             seek_frac: None,
             tracking: false,
@@ -1405,6 +1410,7 @@ impl App {
                 }
             }
             T_STATS => self.on_stats_tick(),
+            T_USAGE => self.on_usage_tick(),
             T_FSCHK => {
                 self.kill_timer(T_FSCHK);
                 self.on_foreground();
@@ -1766,6 +1772,61 @@ impl App {
         store::save_config(&self.cfg);
         self.sync_stats();
         self.render_bar();
+    }
+
+    // ---------------------------------------------------------------- usage --
+
+    /// Start or stop the Claude usage polling to match `usage_style` (any style = poll).
+    /// Starting also fetches at once.
+    pub fn sync_usage(&mut self) {
+        if self.cfg.usage_style != 0 {
+            self.set_timer(T_USAGE, crate::usage::POLL_MS);
+            self.usage_refresh();
+        } else {
+            self.kill_timer(T_USAGE);
+        }
+    }
+
+    fn on_usage_tick(&mut self) {
+        if self.cfg.usage_style == 0 {
+            self.kill_timer(T_USAGE);
+            return;
+        }
+        self.usage_refresh();
+    }
+
+    /// Fetch the usage now (also the manual refresh). Skipped while a 429 / 5xx back-off
+    /// runs or a fetch is already out. True when a fetch started.
+    pub fn usage_refresh(&mut self) -> bool {
+        let now = crate::usage::now_utc();
+        if !self.usage.may_fetch(now) {
+            crate::usage::trace(&format!("skip: backing off for {} s more", self.usage.backoff_until - now));
+            return false;
+        }
+        crate::usage::fetch(self.hwnd.0 as isize)
+    }
+
+    /// A usage fetch finished (`WM_USAGE`). Keeps the last good data when it failed.
+    /// Nothing is drawn from it yet (U2 and U3 read `self.usage`).
+    pub fn on_usage(&mut self) {
+        let Some(f) = crate::usage::take() else { return };
+        let now = crate::usage::now_utc();
+        let failure = f.result.as_ref().err().cloned();
+        self.usage.apply(f, now);
+        let line = match (failure, &self.usage.snap) {
+            (None, Some(s)) => format!("ok {}", crate::usage::summary(s, now, crate::cal::now().1)),
+            (Some(e), snap) => format!(
+                "fail reason={} status={} retry_after={} detail={:?} back_off_s={} kept_data={}",
+                e.reason.label(),
+                e.status.map_or("-".into(), |s| s.to_string()),
+                e.retry_after.map_or("-".into(), |s| s.to_string()),
+                e.detail,
+                (self.usage.backoff_until - now).max(0),
+                snap.is_some(),
+            ),
+            (None, None) => "ok but empty".into(),
+        };
+        crate::usage::trace(&line);
     }
 
     fn on_stats_tick(&mut self) {
@@ -4299,6 +4360,7 @@ mod radio_tests {
             ("radio stall", T_RSTALL),
             ("radio resume", T_RNET),
             ("favorites auto-scroll", T_FSCROLL),
+            ("usage", T_USAGE),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {

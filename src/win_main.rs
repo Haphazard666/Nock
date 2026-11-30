@@ -148,6 +148,7 @@ fn main() -> Result<()> {
             a.plan_scene();
             a.plan_peek();
             a.sync_stats();
+            a.sync_usage();
             a.sync_water();
             a.sync_eyes();
             sys::sync_start_menu(a.cfg.start_menu);
@@ -338,6 +339,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == sys::WM_FSCHK => a.on_fullscreen_check(),
         m if m == sys::WM_APPLIST => a.on_app_list(),
         m if m == crate::tuner::WM_TUNER => a.on_tuner(wp.0),
+        m if m == crate::usage::WM_USAGE => a.on_usage(),
         m if m == crate::tuner::WM_TUNER_PLAY => a.on_tuner_play(wp.0, lp.0),
         m if m == crate::tuner::WM_TUNER_NET => a.on_tuner_net(wp.0, lp.0 != 0),
         m if m == sys::WM_UPDATE => on_update(hwnd, wp.0),
@@ -622,6 +624,7 @@ mod tests {
             ("tuner", crate::tuner::WM_TUNER),
             ("tuner player", crate::tuner::WM_TUNER_PLAY),
             ("tuner network", crate::tuner::WM_TUNER_NET),
+            ("usage", crate::usage::WM_USAGE),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {
