@@ -1,10 +1,10 @@
 # Nock Radio: status and handoff
 
-Last updated: 2026-11-28. Owner: PM.
+Last updated: 2026-11-30. Owner: PM.
 
 ## Where things stand
 
-- Fork: https://github.com/Haphazard666/Nock, main at the T6 merge. Spec v1.8, tasks T0 to T4c and T6 done.
+- Fork: https://github.com/Haphazard666/Nock, main at the T6 merge. Spec v1.9, tasks T0 to T4c and T6 done, T7 (Favorites drag and drop) next.
 - Yuval runs this build daily: `%LOCALAPPDATA%\Programs\Nock\nock.exe`, with the 0.13 backup next to it as `nock.exe.bak-0.13`.
 - Upstream proposal: https://github.com/Akhilesh-Varute/Nock/issues/62, posted 2026-11-28, waiting for the author's reply. Upstream main had not moved since the fork (00685fb).
 

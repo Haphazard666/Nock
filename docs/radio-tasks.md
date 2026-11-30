@@ -12,4 +12,5 @@ Owner: PM. The Engineer does one task per prompt, in order, and stops.
 | T4b | Criterion 12a ("No network" from a network-change event) and criterion 14 (live stream shows no duration in the Media card), then install the build as Yuval's daily Nock with a backup. | Criteria 12 and 14 pass on the machine; full suite still green | Done (installed as daily Nock) |
 | T4c | One automatic restart after a failed network recovery (spec v1.6, criterion 12a). | Wi-Fi off/on while playing: audio comes back with no click | Done (restart path unit-tested only; player recovered by itself live) |
 | T6 | Play/pause on the collapsed pill (spec v1.8, criterion 15), then install. | Criterion 15 passes with hover_expand 0 and 1; full suite green | Done (installed) |
+| T7 | Reorder Favorites by drag and drop (spec v1.9, criterion 16), then install. | Criterion 16 passes live; full suite green | Next |
 | T5 | First an issue to the author proposing the Radio tab; then, if welcome, an upstream-ready PR to Akhilesh-Varute/Nock (clean history, no fork docs). Only if Yuval decides to submit. | | |

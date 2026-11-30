@@ -1,4 +1,6 @@
-# Nock Radio: spec v1.8
+# Nock Radio: spec v1.9
+
+Changed in v1.9: reorder Favorites by drag and drop.
 
 Changed in v1.8: play/pause on the collapsed pill.
 
@@ -75,6 +77,21 @@ Out of scope for v1: song titles from the stream (ICY metadata), recently played
 - With `hover_expand=1`, hovering the button must not open the panel, or the button could never be clicked. Exclude the button area from hover-expand, and report how that was done.
 - Shapes carry the meaning (pause bars, play triangle), not colour. No new polling or always-on timers; redraw on hover change only.
 
+## Reorder Favorites by drag and drop (v1.9)
+
+Yuval's choices: a grip handle, rows sliding apart, auto-scroll at the edges, new stars still added at the bottom.
+
+- **Grip:** only Favorites rows get a grip at the far left (a 2 x 3 dot pattern, drawn in code). It's dim, and brighter on hover. Hit target at least 24 px wide and the full row height, scaled with DPI. Top and Search rows don't change.
+- **Start:** pressing the grip and moving more than about 4 px starts a drag. A grip press with no movement does nothing: it doesn't play the station. Clicks on the rest of the row and the star work as today.
+- **While dragging:** capture the mouse (`SetCapture`) so the drag follows the pointer anywhere. The dragged row follows the pointer vertically, clamped to the list, and looks lifted (lighter background plus a subtle shadow or outline; shape and brightness, not hue). The other rows slide (about 120 ms ease) to open a gap where it will land.
+- **Auto-scroll:** with the pointer within about 24 px of the list's top or bottom edge, the list scrolls, faster nearer the edge. The timer runs only during a drag and is killed when it ends.
+- **Drop:** on release, the new order takes effect and is saved to `stations.txt` at once. Write a temp file and rename it, so a crash can't leave a half-written file. The file format doesn't change; line order is the order.
+- **Cancel:** Esc during a drag, or losing capture, puts the row back where it was and saves nothing.
+- The panel must not auto-close during a drag. Reuse the guard the Shelf and slider drags already use.
+- Playback is untouched. The playing station keeps playing, and its playing marker moves with its row.
+- New stars are still added at the bottom. Removing a star doesn't change the order of the others.
+- No new crates. All animation and auto-scroll timers stop when the drag and the slide settle, so idle CPU stays at 0.
+
 ## Storage
 
 - `%APPDATA%\Nock\stations.txt`, one favorite per line: `name|url_resolved|uuid|countrycode|codec|bitrate|hls`. The 7th field `hls` (0/1) is optional on load, so 6-field lines still load as hls=0. Same style as `apps.txt`. Tolerate bad lines.
@@ -103,3 +120,4 @@ Out of scope for v1: song titles from the stream (ICY metadata), recently played
 13. Pressing Stop never freezes the panel (no visible hitch).
 14. Nock's Media card shows no duration or progress for a live radio stream. Treat a duration over 24 h, or no duration, as live. Tracks with a real length still show their time.
 15. With radio or any other media playing, clicking the right end of the collapsed pill pauses it and clicking again resumes it, without the panel opening, with `hover_expand` set to 0 and to 1.
+16. In Favorites, dragging a station by its grip moves it, the other rows slide apart, dragging near an edge scrolls a long list, the new order survives a restart, and Esc cancels. A plain grip click plays nothing, and Top and Search have no grip.
