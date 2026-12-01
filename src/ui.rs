@@ -418,11 +418,11 @@ pub fn squash(jiggle: f32) -> (f32, f32) {
     (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
 }
 
-/// The tab's label. The Radio tab has an icon instead (see `radio_glyph`).
+/// The tab's label.
 fn tab_label(p: Page) -> &'static str {
     match p {
         Page::Media => "Media",
-        Page::Radio => "",
+        Page::Radio => "Radio",
         Page::Controls => "Controls",
         Page::Tasks => "Today",
         Page::Stats => "Stats",
@@ -437,17 +437,21 @@ fn tab_label(p: Page) -> &'static str {
 
 /// The tab row: from right of the pin to left of the collapse button.
 const TAB_ROW: (f32, f32) = (46.0, EXP_W - 46.0);
+/// Room around a tab's label (half each side). 14, not 16: with "Radio" as text (T8) the
+/// default ten tabs need 502 px of the 508 px row; at 16 they would need 522 and Power would
+/// be left off.
+const TAB_PAD: f32 = 14.0;
 /// The smallest gap between two tabs.
 const TAB_MIN_GAP: f32 = 2.0;
 
 /// Every tab button's width (in `PAGES` order): its label measured with the font the row is
-/// drawn in (`small`), at this Gfx's scale, plus padding. The Radio tab is an icon.
+/// drawn in (`small`), at this Gfx's scale, plus padding.
 /// (U3 guessed the text width from letter counts; real labels were wider, so a row the
 /// picker allowed ran onto the pin and the collapse button.)
 pub fn measure_tabs(g: &Gfx) -> [f32; 11] {
     let mut w = [0.0; 11];
     for (i, p) in crate::app::PAGES.iter().enumerate() {
-        w[i] = if *p == Page::Radio { 32.0 } else { g.text_width(tab_label(*p), &g.fonts.small).ceil() + 16.0 };
+        w[i] = g.text_width(tab_label(*p), &g.fonts.small).ceil() + TAB_PAD;
     }
     w
 }
@@ -482,10 +486,7 @@ pub fn fit_row(shown: &[Page], px: &TabPx) -> Vec<Page> {
 
 /// The name a tab has in the tray's Tabs menu (the Radio tab's button is an icon).
 pub fn tab_menu_label(p: Page) -> &'static str {
-    match p {
-        Page::Radio => "Radio",
-        _ => tab_label(p),
-    }
+    tab_label(p)
 }
 
 /// Where each of these tabs sits in the top row, in the same order.
@@ -538,11 +539,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         }
         let covered = ((pill.x + pill.w).min(r.x + r.w) - pill.x.max(r.x)).max(0.0) / r.w;
         let col = mix(mix(T3, T2, k), a.accent, covered);
-        if *p == Page::Radio {
-            radio_glyph(g, r.cx(), r.cy(), col.fade(ca));
-        } else {
-            g.text(tab_label(*p), r, &f.small, col.fade(ca), Align::Center);
-        }
+        g.text(tab_label(*p), r, &f.small, col.fade(ca), Align::Center);
     }
 
     // the page itself, moved below the tab row; its hit boxes move with it
@@ -1340,17 +1337,6 @@ const C_WARN: Color = Color(1.0, 0.74, 0.26, 1.0);
 /// Playing: blue level bars beside the word "Playing".
 const C_LIVE: Color = Color(0.36, 0.66, 1.0, 1.0);
 
-/// The Radio tab icon, drawn from plain shapes: a small set with a speaker, a dial and an aerial.
-fn radio_glyph(g: &Gfx, cx: f32, cy: f32, col: Color) {
-    let body = Rect::new(cx - 8.5, cy - 3.0, 17.0, 11.0);
-    g.stroke_rrect(body, 2.5, col, 1.4);
-    g.fill_circle(cx - 3.8, cy + 2.5, 2.4, col);
-    g.line((cx + 1.2, cy + 0.6), (cx + 5.4, cy + 0.6), 1.2, col);
-    g.line((cx + 1.2, cy + 4.2), (cx + 5.4, cy + 4.2), 1.2, col);
-    g.line((cx - 5.0, cy - 3.0), (cx + 4.5, cy - 8.0), 1.3, col);
-    g.fill_circle(cx + 4.8, cy - 8.2, 1.2, col);
-}
-
 /// An amber triangle with an exclamation mark (problems).
 fn warn_glyph(g: &Gfx, cx: f32, cy: f32, s: f32, col: Color, ca: f32) {
     g.fill_poly(&[(cx, cy - s * 0.55), (cx + s * 0.6, cy + s * 0.48), (cx - s * 0.6, cy + s * 0.48)], col.fade(ca));
@@ -1560,8 +1546,13 @@ fn page_radio(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             g.fill_rrect(r, 10.0, if now { a.accent.fade(0.22 * ca) } else { Color::white(0.10 * ca) });
             g.stroke_rrect(r, 10.0, Color::white(0.38 * ca), 1.0);
         } else {
-            let bg = if now { a.accent.fade(0.18) } else if over { Color::white(0.12) } else if stripe { Color::white(0.05) } else { Color::white(0.0) };
+            // the last station, shown again after a restart: a lighter accent and an outline
+            let last = !now && rad.hl.as_deref() == Some(st.url.as_str());
+            let bg = if now { a.accent.fade(0.18) } else if last { a.accent.fade(0.10) } else if over { Color::white(0.12) } else if stripe { Color::white(0.05) } else { Color::white(0.0) };
             g.fill_rrect(r, 10.0, bg.fade(ca));
+            if last {
+                g.stroke_rrect(r, 10.0, a.accent.fade(0.55 * ca), 1.0);
+            }
         }
         // Favorites: a 2 x 3 dot grip at the far left, dim, brighter on hover or while dragged
         let dx = if favs { FAV_GRIP_W - 6.0 } else { 0.0 };
