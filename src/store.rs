@@ -588,6 +588,21 @@ pub fn favorites_text(favs: &[Favorite]) -> String {
     text
 }
 
+/// The last station played from a Radio list (`radio_last.txt`), as written by
+/// `app::LastStation::to_text`. None when there is none yet.
+pub fn load_radio_last() -> Option<String> {
+    fs::read_to_string(data_dir().join("radio_last.txt")).ok()
+}
+
+/// Write `radio_last.txt` through a temp file and a rename, so a crash can't leave half a file.
+pub fn save_radio_last(text: &str) {
+    let path = data_dir().join("radio_last.txt");
+    let tmp = data_dir().join("radio_last.tmp");
+    if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 /// Favorites from %APPDATA%\Nock\stations.txt (none when the file is missing).
 #[cfg(any(windows, test))]
 pub fn load_favorites() -> Vec<Favorite> {

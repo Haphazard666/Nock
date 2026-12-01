@@ -402,6 +402,90 @@ pub struct RadioUi {
     pub restart: bool,
     /// the country the Top list is for (the Windows region), if any
     pub country: Option<String>,
+    /// the last station, highlighted in its list after a restart (its URL); cleared when
+    /// another station is played
+    pub hl: Option<String>,
+    /// scroll the highlighted station into view once its list has arrived
+    pub hl_pending: bool,
+    /// the last station was restored this session (only on the first open of the tab)
+    pub restored: bool,
+}
+
+/// The station last played from a list, and which list (T8). Saved to `radio_last.txt` on
+/// play; on the first open of the Radio tab it is shown again (not played).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastStation {
+    pub list: RList,
+    /// the search text, for a station found by search
+    pub query: String,
+    pub station: crate::tuner::Station,
+}
+
+impl LastStation {
+    /// `list=search`, `query=...`, `station=<a station line>`, one per line.
+    pub fn to_text(&self) -> String {
+        let clean = |s: &str| s.replace(['|', '\r', '\n'], " ").trim().to_string();
+        let st = &self.station;
+        let list = match self.list {
+            RList::Top => "top",
+            RList::Search => "search",
+            RList::Favs => "favorites",
+        };
+        format!(
+            "list={list}\nquery={}\nstation={}|{}|{}|{}|{}|{}|{}|{}\n",
+            clean(&self.query),
+            clean(&st.uuid),
+            clean(&st.name),
+            clean(&st.countrycode),
+            clean(&st.codec),
+            st.bitrate,
+            st.hls as u8,
+            clean(&st.tags),
+            clean(&st.url)
+        )
+    }
+
+    /// None when the text is not a whole, sound record.
+    pub fn parse(text: &str) -> Option<LastStation> {
+        let field = |k: &str| text.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix(k).map(str::to_string));
+        let list = match field("list=")?.trim() {
+            "top" => RList::Top,
+            "search" => RList::Search,
+            "favorites" => RList::Favs,
+            _ => return None,
+        };
+        let station = crate::tuner::parse_line(&field("station=")?)?;
+        Some(LastStation { list, query: field("query=").unwrap_or_default().trim().to_string(), station })
+    }
+}
+
+/// How to show the last station again when the Radio tab opens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadioRestore {
+    pub list: RList,
+    /// run this search again
+    pub search: Option<String>,
+    /// highlight this station (its URL) in the list once it is there
+    pub hl: Option<String>,
+}
+
+/// Top: that list, highlighted. Search: the same search again, highlighted if it comes back.
+/// Favorites: that list, highlighted only if it is still a favorite. A search with no usable
+/// text falls back to Top.
+pub fn radio_restore(last: &LastStation, favs: &[crate::tuner::Station]) -> RadioRestore {
+    let url = Some(last.station.url.clone());
+    match last.list {
+        RList::Favs => RadioRestore { list: RList::Favs, search: None, hl: url.filter(|u| favs.iter().any(|f| f.url == *u)) },
+        RList::Search if crate::tuner::query_for(&last.query).is_some() => RadioRestore { list: RList::Search, search: Some(last.query.clone()), hl: url },
+        _ => RadioRestore { list: RList::Top, search: None, hl: url },
+    }
+}
+
+/// The scroll that puts the station `url` in view in `view` (`rows` visible), or None when it
+/// isn't in the list. It goes in the first row, or as far down as the list allows.
+pub fn radio_scroll_to(view: &[crate::tuner::Station], url: &str, rows: usize) -> Option<usize> {
+    let i = view.iter().position(|s| s.url == url)?;
+    Some(i.min(view.len().saturating_sub(rows)))
 }
 
 impl RadioUi {
@@ -2841,6 +2925,7 @@ impl App {
                             _ => self.radio_stop(),
                         }
                     } else {
+                        self.radio_remember(&st);
                         self.radio_play(st);
                     }
                 }
@@ -2915,6 +3000,10 @@ impl App {
             self.rad.favs = crate::tuner::load_favorites();
             self.rad.favs_loaded = true;
         }
+        if !self.rad.restored {
+            self.rad.restored = true;
+            self.radio_restore_last();
+        }
         if self.rad.top.is_none() && self.rad.top_fetch.is_none() {
             crate::tuner::trace("radio tab opened: loading Top");
             self.rad.top_err = false;
@@ -2922,6 +3011,51 @@ impl App {
             self.rad.top_fetch = Some(crate::tuner::fetch(self.hwnd.0 as isize, crate::tuner::Query::Top(self.rad.country.clone())));
         }
         self.sync_timers();
+    }
+
+    /// Save the station about to play, with the list it was picked from (and the search).
+    fn radio_remember(&mut self, st: &crate::tuner::Station) {
+        let query = if self.rad.list == RList::Search { self.rad.searched.clone() } else { String::new() };
+        let last = LastStation { list: self.rad.list, query, station: st.clone() };
+        store::save_radio_last(&last.to_text());
+        self.rad.hl = None;
+        self.rad.hl_pending = false;
+    }
+
+    /// First open of the tab this session: show the last station again (its list, the
+    /// station highlighted and in view, the strip ready to play it), without playing.
+    fn radio_restore_last(&mut self) {
+        if self.rad.now.is_some() {
+            return; // something was played already this session
+        }
+        let Some(last) = store::load_radio_last().as_deref().and_then(LastStation::parse) else { return };
+        let r = radio_restore(&last, &self.rad.favs);
+        crate::tuner::trace(&format!("restore last station: list {:?}, highlight {}", r.list, r.hl.is_some()));
+        self.rad.now = Some(last.station);
+        self.rad.status = RStatus::Idle;
+        self.rad.list = r.list;
+        self.rad.hl = r.hl;
+        self.rad.hl_pending = self.rad.hl.is_some();
+        if let Some(q) = r.search {
+            self.rad.query = q.clone();
+            self.radio_search(&q);
+        }
+        self.radio_scroll_to_hl();
+    }
+
+    /// Scroll the highlighted station into view once the list shown has it.
+    fn radio_scroll_to_hl(&mut self) {
+        if !self.rad.hl_pending || self.rad.loading() {
+            return;
+        }
+        let Some(url) = self.rad.hl.clone() else { return };
+        if let Some(s) = radio_scroll_to(self.rad.view(), &url, RADIO_ROWS) {
+            self.rad.scroll = s;
+            self.rad.hl_pending = false;
+        } else if self.rad.list == RList::Favs || !self.rad.view().is_empty() {
+            // the list is there and the station isn't in it: the strip still offers it
+            self.rad.hl_pending = false;
+        }
     }
 
     /// Search for what was typed (a two-letter country code, or a name or genre).
@@ -2956,6 +3090,7 @@ impl App {
             return; // an older fetch nobody waits for
         }
         crate::tuner::trace(&format!("list {id} shown"));
+        self.radio_scroll_to_hl();
         self.sync_timers();
         if self.expanded && self.page == Page::Radio {
             self.render();
@@ -4258,6 +4393,97 @@ mod radio_tests {
     use super::*;
     use crate::tuner::{Fail, PlayEv, PlayState};
 
+    // ------------------------------------------------ T8: the last station
+
+    fn station(n: usize) -> crate::tuner::Station {
+        crate::tuner::Station {
+            uuid: format!("uuid-{n}"),
+            name: format!("Station {n}"),
+            countrycode: "IL".into(),
+            codec: "MP3".into(),
+            bitrate: 128,
+            hls: false,
+            tags: "jazz,news".into(),
+            url: format!("https://radio.example/{n}"),
+        }
+    }
+
+    #[test]
+    fn the_last_station_is_saved_and_read_back() {
+        for (list, query) in [(RList::Top, ""), (RList::Search, "jazz"), (RList::Favs, "")] {
+            let last = LastStation { list, query: query.into(), station: station(3) };
+            assert_eq!(LastStation::parse(&last.to_text()), Some(last.clone()), "{list:?}");
+        }
+        // what a station or search can hold can't break the record
+        let mut odd = station(4);
+        odd.name = "Kan | Bet\nnews".into();
+        let last = LastStation { list: RList::Search, query: "a|b\nc".into(), station: odd };
+        let back = LastStation::parse(&last.to_text()).unwrap();
+        assert_eq!((back.station.name.as_str(), back.query.as_str()), ("Kan   Bet news", "a b c"));
+        // a missing or damaged file gives nothing, not a half station
+        for bad in ["", "list=top", "list=elsewhere\nstation=u|n|IL|MP3|1|0||https://x", "list=top\nstation=u|n|IL|MP3|1|0||ftp://x"] {
+            assert_eq!(LastStation::parse(bad), None, "{bad:?}");
+        }
+        // CRLF from an edited file
+        let crlf = last_crlf();
+        assert_eq!(LastStation::parse(&crlf).map(|l| l.list), Some(RList::Top));
+        // and through the data folder (this test run's scratch folder)
+        let last = LastStation { list: RList::Search, query: "BBC".into(), station: station(7) };
+        store::save_radio_last(&last.to_text());
+        assert_eq!(store::load_radio_last().as_deref().and_then(LastStation::parse), Some(last));
+    }
+
+    fn last_crlf() -> String {
+        "list=top\r\nquery=\r\nstation=u|n|IL|MP3|1|0||https://x\r\n".into()
+    }
+
+    #[test]
+    fn restoring_selects_the_list_and_highlights_the_station() {
+        let favs = vec![station(1), station(2)];
+        let url = |n: usize| Some(format!("https://radio.example/{n}"));
+        // Top: that list, highlighted
+        let r = radio_restore(&LastStation { list: RList::Top, query: String::new(), station: station(9) }, &favs);
+        assert_eq!(r, RadioRestore { list: RList::Top, search: None, hl: url(9) });
+        // Search: the same search again
+        let r = radio_restore(&LastStation { list: RList::Search, query: "jazz".into(), station: station(9) }, &favs);
+        assert_eq!(r, RadioRestore { list: RList::Search, search: Some("jazz".into()), hl: url(9) });
+        // a search with no usable text: Top
+        let r = radio_restore(&LastStation { list: RList::Search, query: "  ".into(), station: station(9) }, &favs);
+        assert_eq!(r.list, RList::Top);
+        // Favorites, still a favorite: highlighted
+        let r = radio_restore(&LastStation { list: RList::Favs, query: String::new(), station: station(2) }, &favs);
+        assert_eq!(r, RadioRestore { list: RList::Favs, search: None, hl: url(2) });
+        // removed from favorites since: Favorites, no highlight (the strip still offers it)
+        let r = radio_restore(&LastStation { list: RList::Favs, query: String::new(), station: station(5) }, &favs);
+        assert_eq!(r, RadioRestore { list: RList::Favs, search: None, hl: None });
+    }
+
+    #[test]
+    fn the_highlighted_station_is_scrolled_into_view() {
+        let view: Vec<_> = (0..10).map(station).collect();
+        let u = |n: usize| format!("https://radio.example/{n}");
+        assert_eq!(radio_scroll_to(&view, &u(0), 4), Some(0));
+        assert_eq!(radio_scroll_to(&view, &u(5), 4), Some(5), "at the top of the list");
+        assert_eq!(radio_scroll_to(&view, &u(9), 4), Some(6), "as far down as the list goes");
+        assert_eq!(radio_scroll_to(&view, &u(42), 4), None, "not in the new results");
+        assert_eq!(radio_scroll_to(&view[..2], &u(1), 4), Some(0), "a short list doesn't scroll");
+    }
+
+    #[test]
+    fn the_default_ten_tabs_fit_with_radio_as_text() {
+        // T8: "Radio" is a text label now; the ten default tabs (all but Usage) still fit
+        for scale in [1.0, 1.25, 1.5, 1.75] {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            let g = crate::gfx::Gfx::new((EXP_W * scale) as i32, (60.0 * scale) as i32, scale).expect("gfx");
+            let px = crate::ui::measure_tabs(&g);
+            let ten: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Usage).collect();
+            assert!(crate::ui::tab_row_fits(&ten, &px), "{scale}: {px:?}");
+            assert!(px[1] > 32.0, "the Radio tab is measured as text, not the 32 px icon");
+        }
+    }
+
     const BUF: PlayEv = PlayEv::State(PlayState::Buffering);
     const PLAY: PlayEv = PlayEv::State(PlayState::Playing);
     const PAUSE: PlayEv = PlayEv::State(PlayState::Paused);
@@ -4607,9 +4833,9 @@ mod radio_tests {
         crate::ui::measure_tabs(&g)
     }
 
-    /// The widths measured at every scale (Segoe UI, the row's small font): all eleven need
-    /// 558 px, the row has 508; the ten without Usage fit.
-    const PX: crate::ui::TabPx = [50.0, 32.0, 61.0, 48.0, 42.0, 68.0, 43.0, 43.0, 53.0, 49.0, 49.0];
+    /// The widths measured at every scale (Segoe UI, small font, "Radio" as text, 14 px pad): all eleven need
+    /// 551 px, the row has 508; the ten without Usage fit (502).
+    const PX: crate::ui::TabPx = [48.0, 45.0, 59.0, 46.0, 40.0, 66.0, 41.0, 41.0, 51.0, 47.0, 47.0];
 
     #[test]
     fn tab_picker_defaults_and_capacity() {
@@ -5546,6 +5772,83 @@ mod preview {
         buddy_shot("buddy_courier_say", 7, 1, 4, 1.0, Some("Delivery's late. Again."));
         buddy_shot("buddy_necro_say", 8, 1, 4, 1.0, Some("Death is a pause."));
         std::fs::write(format!("{dir}/coords.json"), format!("{{\n  \"bar\": {{ {} }},\n  \"tabs\": {{ {} }}\n}}", hits.join(", "), tabs.join(", "))).unwrap();
+    }
+
+    /// T8: the tab row with "Radio" as text (every tab, and Yuval's set) at 100 to 175%, and
+    /// the Radio tab after a restart: the last station highlighted, the strip ready to play it.
+    /// PREVIEW_DIR=... cargo test preview::render_radio_t8 -- --ignored
+    #[test]
+    #[ignore]
+    fn render_radio_t8() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
+        let save = |name: &str, w: i32, h: i32, stride: i32, buf: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(w as u32).to_le_bytes());
+            out.extend_from_slice(&(h as u32).to_le_bytes());
+            for y in 0..h {
+                let row = (y * stride * 4) as usize;
+                out.extend_from_slice(&buf[row..row + (w * 4) as usize]);
+            }
+            std::fs::write(format!("{dir}/{name}.raw"), out).unwrap();
+        };
+        let station = |n: usize, name: &str| crate::tuner::Station {
+            uuid: format!("u{n}"),
+            name: name.into(),
+            countrycode: "IL".into(),
+            codec: "MP3".into(),
+            bitrate: 128,
+            hls: false,
+            tags: String::new(),
+            url: format!("https://radio.example/{n}"),
+        };
+        let names = ["Kan Bet", "Galgalatz", "Radio 103FM", "Kan 88", "Eco 99FM", "Radio Haifa", "Kol Hamusica", "Radio Darom"];
+        let draw = |a: &App, name: &str, scale: f32, h: f32| {
+            let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+            a.gfx.begin(pw, ph).unwrap();
+            let mut hits = Vec::new();
+            crate::ui::draw(a, EXP_W, EXP_H, &mut hits);
+            let _ = a.gfx.end();
+            let (bw, _bh, buf) = a.gfx.snapshot();
+            save(name, pw, (h * scale) as i32, bw, &buf);
+        };
+        for scale in [1.0f32, 1.25, 1.5, 1.75] {
+            let mut a = App::new(HWND::default(), scale).expect("app");
+            a.expanded = true;
+            a.sw = Spring::new(EXP_W);
+            a.sh = Spring::new(EXP_H);
+            a.page = Page::Media;
+            for (set, hidden) in [("all", ""), ("default", "usage"), ("yuval", "today,shelf,games,power")] {
+                a.cfg.tabs_hidden = hidden.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+                a.snap_tab();
+                draw(&a, &format!("tabrow_{set}_{}pct", (scale * 100.0) as i32), scale, 48.0);
+            }
+        }
+        // the Radio tab after a restart, Yuval's tabs, 100%
+        let mut a = App::new(HWND::default(), 1.0).expect("app");
+        a.cfg.tabs_hidden = vec!["today".into(), "shelf".into(), "games".into(), "power".into()];
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.page = Page::Radio;
+        a.snap_tab();
+        a.rad.favs_loaded = true;
+        a.rad.restored = true;
+        a.rad.top = Some(names.iter().enumerate().map(|(i, n)| station(i, n)).collect());
+        a.rad.favs = vec![station(1, "Galgalatz"), station(3, "Kan 88")];
+        // Top: the 6th station, scrolled into view and highlighted; the strip offers it
+        a.rad.list = RList::Top;
+        a.rad.now = Some(station(5, names[5]));
+        a.rad.hl = Some(station(5, names[5]).url);
+        a.rad.scroll = radio_scroll_to(a.rad.view(), &station(5, names[5]).url, RADIO_ROWS).unwrap();
+        draw(&a, "radio_restored_top", 1.0, EXP_H);
+        // Favorites, but the station was removed from them: no highlight, the strip still offers it
+        a.rad.list = RList::Favs;
+        a.rad.scroll = 0;
+        a.rad.hl = None;
+        draw(&a, "radio_restored_fav_removed", 1.0, EXP_H);
     }
 
     /// U8: the tab row with every tab configured (Yuval's config) at 100 to 175%, and the ring
