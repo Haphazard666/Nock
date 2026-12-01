@@ -13,4 +13,5 @@ Owner: PM. The Engineer does one task per prompt, in order, and stops.
 | T4c | One automatic restart after a failed network recovery (spec v1.6, criterion 12a). | Wi-Fi off/on while playing: audio comes back with no click | Done (restart path unit-tested only; player recovered by itself live) |
 | T6 | Play/pause on the collapsed pill (spec v1.8, criterion 15), then install. | Criterion 15 passes with hover_expand 0 and 1; full suite green | Done (installed) |
 | T7 | Reorder Favorites by drag and drop (spec v1.9, criterion 16), then install. | Criterion 16 passes live; full suite green | Done (installed) |
+| T8 | Radio tab as a text label; remember the last station and its list (spec v1.10), then install. | Text tab fits with the measured widths; last station restored live without auto-play; full suite green | Done (installed) |
 | T5 | First an issue to the author proposing the Radio tab; then, if welcome, an upstream-ready PR to Akhilesh-Varute/Nock (clean history, no fork docs). Only if Yuval decides to submit. | | |

@@ -20,6 +20,7 @@ Last updated: 2026-11-30. Owner: PM.
 | T4c | One automatic restart if audio doesn't resume after the network returns |
 | T6 | Play/pause on the collapsed pill for any media, kept out of hover_expand |
 | T7 | Reorder Favorites by dragging a grip: rows slide, edge auto-scroll, Esc cancels, atomic save |
+| T8 | Radio tab as a text label (tab label padding 14 px), last station restore (its list, highlighted, never auto-plays) |
 
 ## Open items
 

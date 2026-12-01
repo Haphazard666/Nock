@@ -1,4 +1,6 @@
-# Nock Radio: spec v1.9
+# Nock Radio: spec v1.10
+
+Changed in v1.10: the Radio tab is a text label; the last station is remembered.
 
 Changed in v1.9: reorder Favorites by drag and drop.
 
@@ -26,7 +28,7 @@ A Radio tab in the Nock panel that finds and plays internet radio stations from 
 
 ## Scope v1
 
-- New `Page::Radio` tab, placed right after `Page::Media`.
+- New Page::Radio tab, placed right after Page::Media, labelled "Radio" in the same font and style as the other tabs (tab label padding 14 px).
 - Three lists in the tab: **Top** (most popular in the user's country), **Search** (by name, country or genre tag), **Favorites**.
 - Each row: station name, country code, codec and bitrate, a star to favorite, click to play.
 - A now-playing strip at the top of the tab: station name, play/stop, an error line when a stream fails.
@@ -92,9 +94,21 @@ Yuval's choices: a grip handle, rows sliding apart, auto-scroll at the edges, ne
 - New stars are still added at the bottom. Removing a star doesn't change the order of the others.
 - No new crates. All animation and auto-scroll timers stop when the drag and the slide settle, so idle CPU stays at 0.
 
+## Last station (v1.10)
+
+- Playing a station from a list row saves it, with its list (Top, Search or Favorites) and, for
+  Search, the search text, to `%APPDATA%\Nock\radio_last.txt` (temp file + rename).
+- The first time the Radio tab opens in a session, nothing having played yet: select that list,
+  highlight the station and scroll it into view. For Search, put the text back and run it again;
+  if the station isn't in the new results, no highlight. For Favorites, no highlight if the
+  station is no longer a favorite.
+- Never auto-play. The now-playing strip shows the last station with its play button, so one
+  click resumes it.
+
 ## Storage
 
 - `%APPDATA%\Nock\stations.txt`, one favorite per line: `name|url_resolved|uuid|countrycode|codec|bitrate|hls`. The 7th field `hls` (0/1) is optional on load, so 6-field lines still load as hls=0. Same style as `apps.txt`. Tolerate bad lines.
+- radio_last.txt: list=top|search|favorites, query=..., station=<uuid|name|countrycode|codec|bitrate|hls|tags|url_resolved>.
 - `config.ini`: `radio=1` (tab shown, default) / `0` (tab hidden), with a comment line like the other keys.
 
 ## Code layout
