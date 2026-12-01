@@ -649,15 +649,28 @@ pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<Ba
         return None;
     }
     let stale = u.stale(now).is_some();
-    let suffix = if stale { " ?".to_string() } else { String::new() };
+    // stale for over an hour: the age goes after the "?"
+    let suffix = match (&u.snap, stale) {
+        (Some(s), true) if now - s.fetched_at > CHIP_AGE_SECS => format!(" ? {}", age_short(s.fetched_at, now)),
+        (_, true) => " ?".to_string(),
+        _ => String::new(),
+    };
     let Some(s) = u.snap.as_ref().filter(|s| !s.limits.is_empty()) else {
         // nothing to show yet; after a failure say so (except in "only when close")
         return (u.error.is_some() && style != 4).then(|| BarView { level: Level::Normal, stale: true, prefix: String::new(), text: "Usage".into(), suffix: " ?".into(), shape: Shape::Text, shorter: Vec::new() });
     };
-    let top = top_limit(s)?;
-    let lv = level(top.percent, warn, crit);
-    let pct_only = |l: &Limit| format!("{:.0}%", l.percent.max(0.0));
+    let gone = |l: &Limit| ended(l, stale, now);
+    let pct_only = |l: &Limit| if gone(l) { DASH.to_string() } else { format!("{:.0}%", l.percent.max(0.0)) };
     let pct = |l: &Limit| format!("{} {}", short_name(l), pct_only(l));
+    // the level comes from the windows still running; an ended one's percent is from the old window
+    let live = UsageSnapshot { limits: s.limits.iter().filter(|l| !gone(l)).cloned().collect(), ..Default::default() };
+    let Some(top) = top_limit(&live).and_then(|t| s.limits.iter().find(|l| *l == t)) else {
+        // every window ended: dashes only, and nothing at all in "only when close"
+        let text = main_pair(s).iter().map(|l| pct(l)).collect::<Vec<_>>().join(" \u{00B7} ");
+        let first = main_pair(s).first().map(|l| pct(l)).unwrap_or_default();
+        return (style != 4).then(|| BarView { level: Level::Normal, stale, prefix: String::new(), text, suffix: suffix.clone(), shape: Shape::Text, shorter: vec![format!("{first}{suffix}")] });
+    };
+    let lv = level(top.percent, warn, crit);
     // the time part, long and short: "resets in 20m" / "20m"; "not started" has no short form
     let (when_long, when_short) = match top.resets_at {
         Some(r) if r > now => (reset_text(top, now), Some(countdown(r, now))),
@@ -711,7 +724,10 @@ pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<Ba
         1 if lv == Level::Close => view(pair_text(), Shape::Text, warn_forms(false)),
         1 => view(pair_text(), Shape::Text, normal_forms(pair[0])),
         2 => {
-            let bars = pair.iter().map(|l| (short_name(l), (l.percent / 100.0).clamp(0.0, 1.0), level(l.percent, warn, crit) != Level::Normal)).collect();
+            let bars = pair
+                .iter()
+                .map(|l| if gone(l) { (short_name(l), 0.0, false) } else { (short_name(l), (l.percent / 100.0).clamp(0.0, 1.0), level(l.percent, warn, crit) != Level::Normal) })
+                .collect();
             // too narrow for the bars: the text forms of style a
             let mut shorter = forms(vec![pair_text()]);
             shorter.extend(if lv == Level::Close { warn_forms(false) } else { normal_forms(pair[0]) });
@@ -743,6 +759,60 @@ pub fn stale_text(r: StaleReason) -> &'static str {
         StaleReason::Server => "Server error: trying again later",
         StaleReason::Rejected => "Claude refused the request",
         StaleReason::Old => "Not updated for over 10 minutes",
+    }
+}
+
+// ------------------------------------------------------------ stale data
+//
+// When the data is stale it may be hours old. A window that reset in the meantime has a
+// percent that belongs to the old window, so it shows "–" instead (no fill, no countdown).
+
+/// Data older than this gets its age on the bar chip ("5h 0% · Wk 50% ? 15h").
+pub const CHIP_AGE_SECS: i64 = 3600;
+/// What an ended window says in place of its reset time.
+pub const ENDED_TEXT: &str = "window ended, waiting for new data";
+/// The same, short, for the tooltip's narrow column.
+pub const ENDED_SHORT: &str = "window ended";
+/// The percent of an ended window.
+pub const DASH: &str = "\u{2013}";
+
+/// Did this limit's window end while the data is stale? Then its percent is from the old window.
+pub fn ended(l: &Limit, stale: bool, now: i64) -> bool {
+    stale && l.resets_at.is_some_and(|r| r <= now)
+}
+
+/// The data's age for the chip: "40m", "15h", "2d".
+pub fn age_short(fetched_at: i64, now: i64) -> String {
+    let m = (now - fetched_at).max(0) / 60;
+    match m {
+        0..=59 => format!("{m}m"),
+        60..=2879 => format!("{}h", m / 60),
+        _ => format!("{}d", m / 1440),
+    }
+}
+
+/// The data's age in words: "under a minute ago", "14 min ago", "15 h ago", "2 d ago".
+pub fn age_long(fetched_at: i64, now: i64) -> String {
+    let m = (now - fetched_at).max(0) / 60;
+    match m {
+        0 => "under a minute ago".into(),
+        1..=119 => format!("{m} min ago"),
+        120..=2879 => format!("{} h ago", m / 60),
+        _ => format!("{} d ago", m / 1440),
+    }
+}
+
+/// The stale bar on the Usage tab: "? Data from 15 h ago · Run Claude Code once to refresh the
+/// sign-in", or "? No data yet · ..." before the first answer.
+pub fn stale_banner(r: StaleReason, fetched_at: Option<i64>, now: i64) -> String {
+    let hint = match r {
+        // the age is already in the bar
+        StaleReason::Old => "Waiting for the next update".to_string(),
+        _ => stale_hint(r, fetched_at, now),
+    };
+    match fetched_at {
+        Some(t) => format!("? Data from {} \u{00B7} {hint}", age_long(t, now)),
+        None => format!("? No data yet \u{00B7} {hint}"),
     }
 }
 
@@ -788,10 +858,14 @@ pub fn forecast_line(l: &Limit, now: i64) -> Option<String> {
 }
 
 /// Every limit as a meter, in server order. `offset(utc)` = local - UTC at that instant.
-pub fn meters(s: &UsageSnapshot, warn: u8, crit: u8, now: i64, offset: impl Fn(i64) -> i64) -> Vec<Meter> {
+/// With `stale` data, a window that has reset since shows "–", no fill, no tick, no countdown.
+pub fn meters(s: &UsageSnapshot, warn: u8, crit: u8, now: i64, stale: bool, offset: impl Fn(i64) -> i64) -> Vec<Meter> {
     s.limits
         .iter()
         .map(|l| {
+            if ended(l, stale, now) {
+                return Meter { name: meter_name(l), pct: DASH.into(), frac: 0.0, level: Level::Normal, tick: None, reset: ENDED_TEXT.into(), forecast: None };
+            }
             let lv = level(l.percent, warn, crit);
             let mark = match lv {
                 Level::Crit => "! ",
@@ -861,6 +935,8 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
     };
     let (h5, h5_left, model) = match name {
         "normal" | "stale" => (29.0, Some(2 * 3600 + 10 * 60), 4.0),
+        // fetched 15 h ago, the sign-in expired since; the 5-hour window reset meanwhile
+        "stale15h" => (34.0, Some(2 * 3600 + 10 * 60 - 15 * 3600), 4.0),
         "close" => (74.0, Some(40 * 60), 4.0),
         "crit" => (93.0, Some(20 * 60), 4.0),
         "notstarted" => (0.0, None, 4.0),
@@ -881,7 +957,7 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
     let snap = UsageSnapshot {
         limits: vec![
             lim("session", "session", "5-hour", h5, h5_left),
-            lim("weekly_all", "weekly", "Weekly", 41.0, Some(week)),
+            lim("weekly_all", "weekly", "Weekly", if name == "stale15h" { 50.0 } else { 41.0 }, Some(week)),
             lim("weekly_scoped", "weekly", "Fable", model, Some(week)),
         ],
         products: vec![
@@ -891,7 +967,7 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
             Product { name: "Other".into(), percent: 0.0, percent_of_limit: 0.0 },
         ],
         plan: Some("Max 5x".into()),
-        fetched_at: now - 3 * 60,
+        fetched_at: now - if name == "stale15h" { 15 * 3600 } else { 3 * 60 },
     };
     let mut snap = snap;
     if name == "zerosplit" {
@@ -899,7 +975,7 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
             p.percent = 0.0;
         }
     }
-    let error = (name == "stale").then_some(StaleReason::Expired);
+    let error = matches!(name, "stale" | "stale15h").then_some(StaleReason::Expired);
     Some(Usage { snap: Some(snap), error, ..Default::default() })
 }
 
@@ -1375,7 +1451,7 @@ mod tests {
     #[test]
     fn meters_in_server_order_with_states() {
         let u = std3(74.0, 41.0, 93.0);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 2 * 3600);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 2 * 3600);
         let got: Vec<(&str, &str, Level)> = m.iter().map(|m| (m.name.as_str(), m.pct.as_str(), m.level)).collect();
         assert_eq!(got, [("5-hour session", "▲ 74%", Level::Close), ("Weekly, all models", "41%", Level::Normal), ("Weekly, Fable", "! 93%", Level::Crit)]);
         assert_eq!(m[0].frac, 0.74);
@@ -1390,7 +1466,7 @@ mod tests {
     #[test]
     fn meter_without_a_reset_time() {
         let u = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 41.0, None)]);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0);
         for x in &m {
             assert_eq!(x.reset, "not started");
             assert_eq!(x.tick, None, "no pace tick without a reset time");
@@ -1398,20 +1474,20 @@ mod tests {
         }
         // a reset already passed
         let p = usage(vec![lim("session", "5-hour", 50.0, Some(-1))]);
-        assert_eq!(meters(p.snap.as_ref().unwrap(), 70, 90, AT, |_| 0)[0].reset, "resetting...");
+        assert_eq!(meters(p.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0)[0].reset, "resetting...");
     }
 
     #[test]
     fn forecast_only_under_the_weekly_all_models_meter() {
         let u = std3(29.0, 42.0, 4.0);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0);
         assert_eq!(m[0].forecast, None, "not for the 5-hour window");
         assert_eq!(m[2].forecast, None, "not for a single model");
         // 4 of 7 days gone at 42%: 73.5% -> "~74%" (rounded)
         assert_eq!(m[1].forecast.as_deref(), Some("at this pace you end the week at ~74%"));
         // too early in the week: no forecast
         let early = usage(vec![lim("weekly_all", "Weekly", 3.0, Some(7 * 86400 - 600))]);
-        assert_eq!(meters(early.snap.as_ref().unwrap(), 70, 90, AT, |_| 0)[0].forecast, None);
+        assert_eq!(meters(early.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0)[0].forecast, None);
     }
 
     #[test]
@@ -1480,7 +1556,7 @@ mod tests {
         assert_eq!(countdown(reset, now), "4d 21h");
         // the same through meters(), with the zone's per-date offset
         let u = usage(vec![Limit { resets_at: Some(reset), ..lim("weekly_all", "Weekly", 40.0, None) }]);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, now, |t| offset_in_zone(t, &il).unwrap());
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, now, false, |t| offset_in_zone(t, &il).unwrap());
         assert_eq!(m[0].reset, "resets in 4d 21h · Tue 11:00");
     }
 
@@ -1524,13 +1600,13 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         for style in 1..=4 {
             assert_eq!(bar_view(&u, style, 70, 90, AT), None, "style {style}: chip hidden");
         }
-        assert!(meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0).is_empty());
+        assert!(meters(u.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0).is_empty());
     }
 
     #[test]
     fn a_limit_over_100_percent() {
         let u = usage(vec![lim("session", "5-hour", 130.0, Some(600)), lim("weekly_all", "Weekly", 40.0, Some(86_400))]);
-        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, |_| 0);
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0);
         assert_eq!((m[0].pct.as_str(), m[0].frac, m[0].level), ("! 130%", 1.0, Level::Crit));
         assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "! 5h 130% · resets in 10m");
         assert_eq!(bar_view(&u, 3, 70, 90, AT).unwrap().shorter.last().map(String::as_str), Some("! 130%"));
@@ -1542,11 +1618,95 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
             {"kind":"monthly_tokens","group":"monthly","percent":12,"resets_at":"2026-12-31T00:00:00Z"},
             {"kind":"weekly_scoped","group":"weekly","percent":3,"scope":{"model":{"display_name":"Opus 9"}}}]}"#;
         let s = parse_body(&json::parse(body).unwrap(), AT).unwrap();
-        let m = meters(&s, 70, 90, AT, |_| 0);
+        let m = meters(&s, 70, 90, AT, false, |_| 0);
         assert_eq!(m[0].name, "monthly_tokens");
         assert_eq!(m[1].name, "Weekly, Opus 9");
         assert_eq!(short_name(&s.limits[0]), "monthly_tokens");
         assert_eq!(window_secs(&s.limits[0]), None, "an unknown window has no pace tick");
         assert_eq!(m[0].tick, None);
+    }
+
+    /// U5: stale for over an hour, the chip says how old the data is.
+    #[test]
+    fn the_chip_shows_the_age_after_an_hour_stale() {
+        // the PM's example: 5-hour window not started, weekly at 50%, data 15 h old
+        let mut u = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
+        u.error = Some(StaleReason::Expired);
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + 15 * 3600).unwrap().label(), "5h 0% · Wk 50% ? 15h");
+        // an hour or less: as before
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + 59 * 60).unwrap().label(), "5h 0% · Wk 50% ?");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + CHIP_AGE_SECS).unwrap().label(), "5h 0% · Wk 50% ?");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + CHIP_AGE_SECS + 1).unwrap().label(), "5h 0% · Wk 50% ? 1h");
+        // every shortened form keeps the age
+        let v = bar_view(&u, 1, 70, 90, AT + 15 * 3600).unwrap();
+        assert!(v.shorter.iter().all(|s| s.ends_with(" ? 15h")), "{:?}", v.shorter);
+        // the ring style too, and old data (no failure) the same
+        let fresh = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
+        assert_eq!(bar_view(&fresh, 3, 70, 90, AT + 2 * 3600).unwrap().label(), "Wk 50% ? 2h");
+        // not stale: no age, whatever the age
+        assert_eq!(bar_view(&fresh, 1, 70, 90, AT + 5 * 60).unwrap().label(), "5h 0% · Wk 50%");
+        // the age itself
+        assert_eq!(age_short(AT - 40 * 60, AT), "40m");
+        assert_eq!(age_short(AT - 15 * 3600 - 59 * 60, AT), "15h");
+        assert_eq!(age_short(AT - 47 * 3600, AT), "47h");
+        assert_eq!(age_short(AT - 48 * 3600, AT), "2d");
+        assert_eq!(age_long(AT - 30, AT), "under a minute ago");
+        assert_eq!(age_long(AT - 14 * 60, AT), "14 min ago");
+        assert_eq!(age_long(AT - 15 * 3600, AT), "15 h ago");
+        assert_eq!(age_long(AT - 3 * 86400, AT), "3 d ago");
+    }
+
+    /// U5: a window that reset while the data was stale shows "–", no fill, no countdown.
+    #[test]
+    fn a_window_that_ended_while_stale() {
+        // fetched at AT: 5-hour at 95% resetting in 2 h, weekly 50% in 3 days; now 15 h later
+        let mut u = usage(vec![lim("session", "5-hour", 95.0, Some(2 * 3600)), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
+        u.error = Some(StaleReason::Expired);
+        let now = AT + 15 * 3600;
+        let v = bar_view(&u, 1, 70, 90, now).unwrap();
+        assert_eq!(v.label(), "5h – · Wk 50% ? 15h");
+        assert_eq!(v.level, Level::Normal, "the old window's 95% no longer counts");
+        // mini bars: the ended one is empty and not amber
+        match bar_view(&u, 2, 70, 90, now).unwrap().shape {
+            Shape::Bars(b) => assert_eq!(b, vec![("5h".to_string(), 0.0, false), ("Wk".to_string(), 0.5, false)]),
+            s => panic!("{s:?}"),
+        }
+        // ring: the highest window still running
+        assert_eq!(bar_view(&u, 3, 70, 90, now).unwrap().label(), "Wk 50% ? 15h");
+        // only when close: nothing is close any more
+        assert_eq!(bar_view(&u, 4, 70, 90, now), None);
+        // the tab
+        let m = meters(u.snap.as_ref().unwrap(), 70, 90, now, true, |_| 0);
+        assert_eq!((m[0].pct.as_str(), m[0].frac, m[0].tick, m[0].reset.as_str()), ("–", 0.0, None, ENDED_TEXT));
+        assert_eq!((m[0].level, m[0].forecast.clone()), (Level::Normal, None));
+        assert_eq!(m[1].pct, "50%");
+        assert!(m[1].reset.starts_with("resets in 2d 9h"), "{}", m[1].reset);
+        // the rule itself: only while stale, only once the reset time has passed
+        let s5 = &u.snap.as_ref().unwrap().limits[0];
+        assert!(ended(s5, true, AT + 2 * 3600));
+        assert!(!ended(s5, true, AT + 2 * 3600 - 1));
+        assert!(!ended(s5, false, now), "fresh data: \"resetting...\" as before");
+        assert!(!ended(&lim("session", "5-hour", 0.0, None), true, now), "no reset time: never ended");
+        // fresh data past a reset keeps the old wording
+        let fresh = usage(vec![lim("session", "5-hour", 20.0, Some(-60)), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
+        assert_eq!(meters(fresh.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0)[0].reset, "resetting...");
+        // every window ended: dashes, plain
+        let mut all = usage(vec![lim("session", "5-hour", 40.0, Some(3600)), lim("weekly_all", "Weekly", 50.0, Some(7200))]);
+        all.error = Some(StaleReason::Network);
+        let v = bar_view(&all, 2, 70, 90, AT + 3 * 3600).unwrap();
+        assert_eq!((v.label(), v.shape, v.level), ("5h – · Wk – ? 3h".to_string(), Shape::Text, Level::Normal));
+        assert_eq!(bar_view(&all, 4, 70, 90, AT + 3 * 3600), None);
+    }
+
+    #[test]
+    fn the_stale_bar_text() {
+        let b = |r| stale_banner(r, Some(AT - 15 * 3600), AT);
+        assert_eq!(b(StaleReason::Expired), "? Data from 15 h ago · Run Claude Code once to refresh the sign-in");
+        assert_eq!(b(StaleReason::Network), "? Data from 15 h ago · No connection");
+        assert_eq!(b(StaleReason::Old), "? Data from 15 h ago · Waiting for the next update");
+        assert_eq!(stale_banner(StaleReason::Missing, None, AT), "? No data yet · Run Claude Code once to refresh the sign-in");
+        // the fixture used for the renders
+        let u = fixture("stale15h", AT).unwrap();
+        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "5h – · Wk 50% ? 15h");
     }
 }

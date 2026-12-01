@@ -824,58 +824,59 @@ const U_TRACK: Color = Color::rgb(0x34, 0x39, 0x44);
 const U_AMBER: Color = Color::rgb(0xf2, 0xa9, 0x3b);
 const U_PRODUCT: Color = Color::rgb(0x8f, 0xb6, 0xff);
 const U_TICK: Color = Color::rgb(0xe6, 0xe8, 0xec);
+/// The stale bar: amber text on dark amber (6.6:1).
+const U_STALE_BAR: Color = Color::rgb(0x3a, 0x2f, 0x1c);
+/// Numbers, bars and ticks of stale data.
+const STALE_DIM: f32 = 0.4;
+/// How far the stale bar pushes the rest of the tab down.
+const STALE_BAR_H: f32 = 28.0;
 
-/// Split `s` into at most two lines that fit `w` (the second is cut with "..." by the font).
-fn two_lines(g: &Gfx, s: &str, f: &Font, w: f32) -> Vec<String> {
-    if g.text_width(s, f) <= w {
-        return vec![s.to_string()];
-    }
-    let words: Vec<&str> = s.split(' ').collect();
-    let mut first = String::new();
-    let mut i = 0;
-    while i < words.len() {
-        let next = if first.is_empty() { words[i].to_string() } else { format!("{first} {}", words[i]) };
-        if g.text_width(&next, f) > w && !first.is_empty() {
-            break;
-        }
-        first = next;
-        i += 1;
-    }
-    let rest = words[i..].join(" ");
-    if rest.is_empty() { vec![first] } else { vec![first, rest] }
-}
-
-/// The Usage tab: one meter per limit (left), this week by product, the stale hint and the
-/// refresh button (right / bottom). Reads `a.usage` only.
+/// The Usage tab: one meter per limit (left), this week by product (right), the refresh
+/// button (bottom). Stale data gets a full-width amber bar under the header and its numbers,
+/// bars and ticks dimmed. Reads `a.usage` only.
 fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
-    use crate::usage::{meters, shown_products, stale_hint, tab_title, updated_text, Level};
+    use crate::usage::{meters, shown_products, stale_banner, tab_title, updated_text, Level};
     let g = &a.gfx;
     let f = &g.fonts;
     let now = crate::usage::now_utc();
     let snap = a.usage.snap.as_ref();
     let stale = a.usage.stale(now);
-    // stale: the numbers stay, dimmed
-    let dim = if stale.is_some() { 0.45 } else { 1.0 };
-    let num = if stale.is_some() { T2 } else { T1 };
+    // stale: the numbers stay, at 40%
+    let dim = if stale.is_some() { STALE_DIM } else { 1.0 };
+    let num = T1;
     let (l, lw) = (24.0, 316.0);
     let (rx, rw) = (364.0, EXP_W - 24.0 - 364.0);
 
-    // header: plan left, "updated N min ago" right
+    // header: plan left, "updated N min ago" right (when stale the bar below says how old)
     g.text(&tab_title(snap), Rect::new(l, 0.0, 300.0, 20.0), &f.menu, T1.fade(ca), Align::Left);
-    if let Some(s) = snap {
+    if let (Some(s), None) = (snap, stale) {
         g.text(&updated_text(s.fetched_at, now), Rect::new(EXP_W - 24.0 - 220.0, 0.0, 220.0, 20.0), &f.tiny, T2.fade(ca), Align::Right);
     }
+
+    // the stale bar, full width: "? Data from 15 h ago · Run Claude Code once to refresh the sign-in"
+    let off = match stale {
+        Some(r) => {
+            let bar = Rect::new(l, 22.0, EXP_W - 2.0 * l, 22.0);
+            g.fill_rrect(bar, 6.0, U_STALE_BAR.fade(ca));
+            let text = stale_banner(r, snap.map(|s| s.fetched_at), now);
+            let inner = bar.w - 20.0;
+            let font = if g.text_width(&text, &f.small) <= inner { &f.small } else { &f.tiny };
+            g.text(&text, Rect::new(bar.x + 10.0, bar.y, inner, bar.h), font, U_AMBER.fade(ca), Align::Left);
+            STALE_BAR_H
+        }
+        None => 0.0,
+    };
 
     // an answer with no limits in it reads the same as no answer yet
     match snap.filter(|s| !s.limits.is_empty()) {
         None => {
             let msg = if a.usage.error.is_some() { "No usage data yet" } else { "Loading usage\u{2026}" };
-            g.text(msg, Rect::new(l, 40.0, lw, 22.0), &f.small, T2.fade(ca), Align::Left);
+            g.text(msg, Rect::new(l, 40.0 + off, lw, 22.0), &f.small, T2.fade(ca), Align::Left);
         }
         Some(s) => {
-            let ms = meters(s, a.cfg.usage_warn, a.cfg.usage_crit, now, crate::usage::local_offset_at);
+            let ms = meters(s, a.cfg.usage_warn, a.cfg.usage_crit, now, stale.is_some(), crate::usage::local_offset_at);
             let has_forecast = ms.iter().any(|m| m.forecast.is_some());
-            let top = 21.0;
+            let top = 21.0 + off;
             let bottom = 167.0 - if has_forecast { 14.0 } else { 0.0 };
             let full_h = 44.0;
             let compact = ms.len() as f32 * full_h > bottom - top + 0.5;
@@ -888,12 +889,14 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
                 let fill = if warm { U_AMBER } else { U_BLUE };
                 let pct_col = if warm && stale.is_none() { U_AMBER } else { num };
                 if compact {
-                    g.text(&m.name, Rect::new(l, y, 150.0, 16.0), &f.small, num.fade(ca), Align::Left);
-                    g.text(&m.reset, Rect::new(l + 150.0, y, lw - 150.0 - 56.0, 16.0), &f.tiny, T2.fade(ca), Align::Left);
-                    g.text(&m.pct, Rect::new(l + lw - 56.0, y, 56.0, 16.0), &f.small, pct_col.fade(ca), Align::Right);
+                    g.text(&m.name, Rect::new(l, y, 112.0, 16.0), &f.small, num.fade(ca), Align::Left);
+                    // an ended window's "–" is narrow: its longer text may use the room
+                    let pct_w = if m.pct == crate::usage::DASH { 16.0 } else { 48.0 };
+                    g.text(&m.reset, Rect::new(l + 112.0, y, lw - 112.0 - pct_w, 16.0), &f.tiny, T2.fade(ca), Align::Left);
+                    g.text(&m.pct, Rect::new(l + lw - 48.0, y, 48.0, 16.0), &f.small, pct_col.fade(dim * ca), Align::Right);
                 } else {
                     g.text(&m.name, Rect::new(l, y, lw - 80.0, 18.0), &f.small, num.fade(ca), Align::Left);
-                    g.text(&m.pct, Rect::new(l + lw - 80.0, y - 1.0, 80.0, 20.0), &f.title, pct_col.fade(ca), Align::Right);
+                    g.text(&m.pct, Rect::new(l + lw - 80.0, y - 1.0, 80.0, 20.0), &f.title, pct_col.fade(dim * ca), Align::Right);
                 }
                 let bar_y = y + if compact { 17.0 } else { 20.0 };
                 let bar_h = if compact { 6.0 } else { 8.0 };
@@ -913,7 +916,7 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
                 }
                 y += row_h;
                 if let Some(fc) = &m.forecast {
-                    g.text(fc, Rect::new(l, y - 2.0, lw, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+                    g.text(fc, Rect::new(l, y - 2.0, lw, 14.0), &f.tiny, T2.fade(dim * ca), Align::Left);
                     y += 14.0;
                 }
             }
@@ -928,12 +931,13 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             // this week by product: rows at 0% are left out, and the section when all are
             let products = shown_products(s);
             if !products.is_empty() {
-                g.text("This week by product", Rect::new(rx, 24.0, rw, 18.0), &f.small, T1.fade(ca), Align::Left);
+                g.text("This week by product", Rect::new(rx, 24.0 + off, rw, 18.0), &f.small, T1.fade(ca), Align::Left);
             }
-            let mut py = 46.0;
-            for p in products.iter().take(4) {
+            let mut py = 46.0 + off;
+            // with the stale bar there is room for three
+            for p in products.iter().take(if off > 0.0 { 3 } else { 4 }) {
                 g.text(&p.name, Rect::new(rx, py, rw - 44.0, 14.0), &f.tiny, T2.fade(ca), Align::Left);
-                g.text(&format!("{:.0}%", p.percent), Rect::new(rx + rw - 44.0, py, 44.0, 14.0), &f.tiny, num.fade(ca), Align::Right);
+                g.text(&format!("{:.0}%", p.percent), Rect::new(rx + rw - 44.0, py, 44.0, 14.0), &f.tiny, num.fade(dim * ca), Align::Right);
                 let tr = Rect::new(rx, py + 16.0, rw, 4.0);
                 g.fill_rrect(tr, 2.0, U_TRACK.fade(ca));
                 let frac = (p.percent / 100.0).clamp(0.0, 1.0);
@@ -942,14 +946,6 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
                 }
                 py += 23.0;
             }
-        }
-    }
-
-    // stale hint (two lines at most), right column
-    if let Some(r) = stale {
-        let hint = format!("? {}", stale_hint(r, snap.map(|s| s.fetched_at), now));
-        for (i, line) in two_lines(g, &hint, &f.tiny, rw).iter().enumerate() {
-            g.text(line, Rect::new(rx, 140.0 + i as f32 * 13.0, rw, 14.0), &f.tiny, T1.fade(ca), Align::Left);
         }
     }
 
