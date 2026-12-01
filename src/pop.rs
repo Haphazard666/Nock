@@ -455,6 +455,7 @@ impl App {
         let usage_snap = self.usage.snap.clone();
         let usage_now = crate::usage::now_utc();
         let usage_stale = self.usage.stale(usage_now);
+        let usage_key_error = self.usage.key_error;
         let (usage_warn, usage_crit) = (self.cfg.usage_warn, self.cfg.usage_crit);
         let phase = self.link_phase;
         let link_msg = self.link_msg.clone();
@@ -529,10 +530,12 @@ impl App {
         match kind {
             // only ever shown as the hover tooltip
             BarAct::Usage => {
-                use crate::usage::{countdown, level, local_day_time, local_offset_at, stale_text, updated_text, Level};
+                use crate::usage::{countdown, ended, level, local_day_time, local_offset_at, stale_lines, updated_text, Level, DASH, ENDED_SHORT};
                 let now = usage_now;
                 // secondary text: the theme's 50% black is only 3.5:1 on the light surface
                 let t2 = if light { Color(0.07, 0.07, 0.08, 0.66) } else { th.t2 };
+                // the stale line: amber, darker on light (7.0:1 on light, 8.5:1 on dark)
+                let amber = if light { Color::rgb(0x7a, 0x4a, 0x00) } else { Color::rgb(0xf2, 0xa9, 0x3b) };
                 let plan = usage_snap.as_ref().and_then(|s| s.plan.clone()).unwrap_or_default();
                 let yy = y;
                 ops.push(Box::new(move |g, _h, _| {
@@ -540,6 +543,14 @@ impl App {
                     g.text(&plan, Rect::new(w - 16.0 - 100.0, yy, 100.0, 24.0), &g.fonts.small, t2, Align::Right);
                 }));
                 y += 30.0;
+                // stale: say so first
+                if let Some(r) = usage_stale {
+                    for s in stale_lines(r, usage_key_error) {
+                        ops.push(note(format!("? {s}"), y, amber));
+                        y += 22.0;
+                    }
+                    y += 2.0;
+                }
                 match usage_snap.as_ref().filter(|s| !s.limits.is_empty()) {
                     None => {
                         ops.push(note("No usage data yet".into(), y, t2));
@@ -550,8 +561,11 @@ impl App {
                             let name = l.name.clone();
                             // "close" is told by the symbol, not by colour
                             let mark = if level(l.percent, usage_warn, usage_crit) == Level::Normal { "" } else { "\u{25B2} " };
-                            let pct = format!("{mark}{:.0}%", l.percent.max(0.0));
+                            // a window that reset while the data was stale: its percent is from the old one
+                            let gone = ended(l, usage_stale.is_some(), now);
+                            let pct = if gone { DASH.to_string() } else { format!("{mark}{:.0}%", l.percent.max(0.0)) };
                             let when = match l.resets_at {
+                                _ if gone => ENDED_SHORT.to_string(),
                                 None => "not started".to_string(),
                                 Some(r) if r <= now => "resetting...".to_string(),
                                 Some(r) => format!("{} \u{00B7} {}", countdown(r, now), local_day_time(r, local_offset_at(r))),
@@ -569,11 +583,9 @@ impl App {
                         y += 6.0;
                         ops.push(note(updated_text(s.fetched_at, now), y, t2));
                         y += 22.0;
+                        ops.push(note(s.source.text().into(), y, t2));
+                        y += 22.0;
                     }
-                }
-                if let Some(r) = usage_stale {
-                    ops.push(note(format!("? {}", stale_text(r)), y, t2));
-                    y += 22.0;
                 }
                 y += 6.0;
             }

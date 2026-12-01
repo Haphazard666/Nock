@@ -340,6 +340,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == sys::WM_APPLIST => a.on_app_list(),
         m if m == crate::tuner::WM_TUNER => a.on_tuner(wp.0),
         m if m == crate::usage::WM_USAGE => a.on_usage(),
+        m if m == crate::usage::WM_USAGE_KEY => a.on_usage_key(),
         m if m == crate::tuner::WM_TUNER_PLAY => a.on_tuner_play(wp.0, lp.0),
         m if m == crate::tuner::WM_TUNER_NET => a.on_tuner_net(wp.0, lp.0 != 0),
         m if m == sys::WM_UPDATE => on_update(hwnd, wp.0),
@@ -394,7 +395,14 @@ fn remove_tray(hwnd: HWND) {
 }
 
 /// Tray command ids of the Tabs menu: one per tab, in `app::PAGES` order.
-const TRAY_TAB_FIRST: usize = 110;
+// Tray command ids. "Show on display" uses 100 to 116, so the usage items and the tab
+// picker start above it (they used to share 101 to 116 with it).
+const TRAY_TAB_FIRST: usize = 220;
+const TRAY_USAGE_STYLE: usize = 200; // 200 to 204: off, a to d
+const TRAY_USAGE_OPEN: usize = 205;
+const TRAY_USAGE_MODELS: usize = 206;
+const TRAY_USAGE_KEY: usize = 207;
+const TRAY_USAGE_FORGET: usize = 208;
 
 fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
     let ev = (lp.0 & 0xffff) as u32;
@@ -480,17 +488,25 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Tabs"));
         }
         if let Ok(sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(sub, MF_STRING, 106, w!("Open usage"));
+            let _ = AppendMenuW(sub, MF_STRING, TRAY_USAGE_OPEN, w!("Open usage"));
             let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
             // radio items: one of them is always the current style
             let cur = a.cfg.usage_style;
             let mark = |id: u8| if cur == id { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | mark(0), 101, w!("Off"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(1), 102, w!("Text"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(2), 103, w!("Mini bars"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(3), 104, w!("Ring"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(4), 105, w!("Only when close"));
-            let _ = CheckMenuRadioItem(sub, 101, 105, 101 + cur.min(4) as u32, MF_BYCOMMAND.0);
+            let s0 = TRAY_USAGE_STYLE;
+            let _ = AppendMenuW(sub, MF_STRING | mark(0), s0, w!("Off"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(1), s0 + 1, w!("Text"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(2), s0 + 2, w!("Mini bars"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(3), s0 + 3, w!("Ring"));
+            let _ = AppendMenuW(sub, MF_STRING | mark(4), s0 + 4, w!("Only when close"));
+            let _ = CheckMenuRadioItem(sub, s0 as u32, s0 as u32 + 4, s0 as u32 + cur.min(4) as u32, MF_BYCOMMAND.0);
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let pm = if a.cfg.usage_bar_models { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(sub, MF_STRING | pm, TRAY_USAGE_MODELS, w!("Show per-model limits in bar"));
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(sub, MF_STRING, TRAY_USAGE_KEY, w!("Use session key from clipboard"));
+            let fk = if crate::usage::has_key() { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(sub, fk, TRAY_USAGE_FORGET, w!("Forget session key"));
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Claude usage"));
         }
         let fb = if a.cfg.idle_focus_bar { MF_CHECKED } else { MF_UNCHECKED };
@@ -614,8 +630,11 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             15 => sys::check_update(hwnd.0 as isize),
             20..=29 => a.set_buddy((cmd.0 - 20) as u8),
             90..=94 => a.set_idle_glance((cmd.0 - 90) as u8),
-            101..=105 => a.set_usage_style((cmd.0 - 101) as u8),
-            106 => a.open_usage_page(),
+            n if (TRAY_USAGE_STYLE as i32..=TRAY_USAGE_STYLE as i32 + 4).contains(&n) => a.set_usage_style((n - TRAY_USAGE_STYLE as i32) as u8),
+            n if n == TRAY_USAGE_OPEN as i32 => a.open_usage_page(),
+            n if n == TRAY_USAGE_MODELS as i32 => a.toggle_usage_models(),
+            n if n == TRAY_USAGE_KEY as i32 => a.paste_session_key(),
+            n if n == TRAY_USAGE_FORGET as i32 => a.forget_session_key(),
             n if (TRAY_TAB_FIRST as i32..TRAY_TAB_FIRST as i32 + app::PAGES.len() as i32).contains(&n) => {
                 a.toggle_tab(app::PAGES[(n - TRAY_TAB_FIRST as i32) as usize]);
             }
@@ -665,6 +684,7 @@ mod tests {
             ("tuner player", crate::tuner::WM_TUNER_PLAY),
             ("tuner network", crate::tuner::WM_TUNER_NET),
             ("usage", crate::usage::WM_USAGE),
+            ("usage key", crate::usage::WM_USAGE_KEY),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {

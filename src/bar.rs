@@ -231,7 +231,7 @@ impl App {
         let clock24 = self.cfg.clock_24h;
         let clock_style = self.cfg.clock_style;
         let stats = self.stats;
-        let usage_view = crate::usage::bar_view(&self.usage, self.cfg.usage_style, self.cfg.usage_warn, self.cfg.usage_crit, crate::usage::now_utc());
+        let usage_view = crate::usage::bar_view(&self.usage, self.cfg.usage_style, self.cfg.usage_warn, self.cfg.usage_crit, crate::usage::now_utc(), self.cfg.usage_bar_models);
         let accent = self.accent;
         let active = self.pop_kind();
         // connecting: the icon breathes while a Wi-Fi / Bluetooth attempt is running

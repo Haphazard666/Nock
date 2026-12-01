@@ -139,6 +139,11 @@ pub struct Config {
     /// Usage percent where the display turns to a warning, and to critical.
     pub usage_warn: u8,
     pub usage_crit: u8,
+    /// Text and Mini bars show every limit (per-model ones too), not just 5-hour and weekly.
+    pub usage_bar_models: bool,
+    /// The claude.ai organization the stored session key reads usage for (not a secret; the
+    /// key itself is only in `session.bin`, DPAPI-encrypted). Empty = none chosen.
+    pub usage_org: String,
     /// Tabs whose button is hidden from the tab row, by key ("usage", "games", ...). Hiding
     /// a tab never stops its feature. Kept in step with `radio` (the Radio spec's key).
     pub tabs_hidden: Vec<String>,
@@ -255,6 +260,10 @@ usage_style=a
 # usage percent that shows as a warning, and as critical
 usage_warn=70
 usage_crit=90
+# text and mini bars show per-model limits too (Fable): 1 = on
+usage_bar_models=1
+# claude.ai organization for the optional session key (the key itself is stored encrypted in session.bin)
+usage_org=
 # tab buttons hidden from the panel (the feature keeps working): media, radio, controls, today, stats, clipboard, shelf, apps, games, power, usage
 tabs_hidden=usage
 ";
@@ -297,6 +306,8 @@ fn cfg_defaults() -> Config {
         usage_style: 1,
         usage_warn: 70,
         usage_crit: 90,
+        usage_bar_models: true,
+        usage_org: String::new(),
         tabs_hidden: vec!["usage".to_string()],
     }
 }
@@ -348,6 +359,8 @@ pub fn load_config() -> Config {
                 "usage_warn" => cfg.usage_warn = v.trim().parse::<u8>().unwrap_or(70).min(100),
                 "usage_crit" => cfg.usage_crit = v.trim().parse::<u8>().unwrap_or(90).min(100),
                 "tabs_hidden" => cfg.tabs_hidden = parse_tabs_hidden(v),
+                "usage_bar_models" => cfg.usage_bar_models = on,
+                "usage_org" => cfg.usage_org = crate::usage::clean_org(v).unwrap_or_default(),
                 "calendar_url" => cfg.calendar_url = v.trim().to_string(),
                 "eye_min" => cfg.eye_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
                 "clock_style" => cfg.clock_style = v.trim().parse::<u8>().unwrap_or(0).min(3),
@@ -367,7 +380,7 @@ pub fn load_config() -> Config {
     sync_radio_tab(&mut cfg);
     // A config file from an older version lacks the newer settings: write the
     // file back with every setting present (keeping the user's values).
-    let keys = ["hover_expand", "eq_animation", "clock_24h", "reserve_space", "top_bar", "buddy", "scenes", "scene_min", "stats", "clock_style", "water_min", "auto_break", "eye_min", "start_menu", "fs_hide", "auto_hide", "smart_hide", "auto_close", "smart", "calendar_url", "smart_sound", "monitor", "idle_glance", "idle_focus_bar", "idle_meeting_hours", "day_line", "day_start", "day_end", "idle_cycle", "state_dot", "peek", "radio", "usage_style", "usage_warn", "usage_crit", "tabs_hidden"];
+    let keys = ["hover_expand", "eq_animation", "clock_24h", "reserve_space", "top_bar", "buddy", "scenes", "scene_min", "stats", "clock_style", "water_min", "auto_break", "eye_min", "start_menu", "fs_hide", "auto_hide", "smart_hide", "auto_close", "smart", "calendar_url", "smart_sound", "monitor", "idle_glance", "idle_focus_bar", "idle_meeting_hours", "day_line", "day_start", "day_end", "idle_cycle", "state_dot", "peek", "radio", "usage_style", "usage_warn", "usage_crit", "usage_bar_models", "usage_org", "tabs_hidden"];
     let present = |k: &str| text.lines().any(|l| l.trim().split_once('=').map(|(a, _)| a.trim() == k).unwrap_or(false));
     if keys.iter().any(|k| !present(k)) {
         save_config(&cfg);
@@ -378,7 +391,7 @@ pub fn load_config() -> Config {
 pub fn save_config(c: &Config) {
     let b = |v: bool| if v { 1 } else { 0 };
     let text = format!(
-        "# Nock settings (1 = on, 0 = off)\nhover_expand={}\neq_animation={}\nclock_24h={}\nreserve_space={}\ntop_bar={}\n# buddy: 0 = off, 2 = cat, 5 = robot, 6 = ronin, 7 = courier, 8 = necromancer (1, 3 and 4 were retired and now give the robot)\nbuddy={}\n# fight scenes now and then (needs a buddy): 1 = on\nscenes={}\n# average minutes between scenes (1 to 60)\nscene_min={}\n# CPU and memory read-out on the top bar: 1 = on\nstats={}\n# top bar clock: 0 = digital, 1 = analog, 2 = binary, 3 = countdown to Friday\nclock_style={}\n# minutes between water reminders (0 = off)\nwater_min={}\n# after a focus session start a 5 minute break, then focus again: 1 = on\nauto_break={}\n# minutes between look-away reminders for your eyes (0 = off)\neye_min={}\n# a Start Menu shortcut so typing Nock in Windows search finds it: 1 = on\nstart_menu={}\n# hide the notch and bar while a full-screen app or game is in front: 1 = on\nfs_hide={}\n# keep the notch and bar hidden until the pointer touches the top edge: 1 = on\nauto_hide={}\n# fade the notch out while a window covers it, and back in when the window moves away: 1 = on\nsmart_hide={}\n# close the open panel when the pointer leaves it or another window comes to the front: 1 = on\nauto_close={}\n# smart notch hints (low battery, take a break after 90 min at the PC, link/code copied): 1 = on\nsmart={}\n# calendar link (Google: Settings > your calendar > Secret address in iCal format) for meeting hints; empty = off\ncalendar_url={}\n# a short chime with meeting, low battery and break hints: 1 = on\nsmart_sound={}\n# display for the notch and bar: 0 = primary, 2 = second display, and so on\nmonitor={}\n# extra beside the idle clock: 0 = off, 1 = tasks left, 2 = focus minutes today, 3 = CPU and RAM, 4 = next meeting\nidle_glance={}\n# progress line on the notch while a focus session runs: 1 = on\nidle_focus_bar={}\n# next meeting glance (idle_glance=4) shows meetings starting within this many hours (1 to 12)\nidle_meeting_hours={}\n# thin line along the bottom of the idle notch: how much of your workday has passed: 1 = on\nday_line={}\n# workday for the day line, in hours (0 to 24)\nday_start={}\nday_end={}\n# scroll up over the idle notch cycles time, date, tasks left and focus today: 1 = on\nidle_cycle={}\n# a state glyph on the notch: dot, ring (mic in use), amber square (battery low), arc (focus session): 1 = on\nstate_dot={}\n# now and then the buddy peeks over the bottom edge of the notch (robot and kitty): 1 = on\npeek={}\n# Radio tab (internet radio): 1 = shown, 0 = hidden\nradio={}\n# Claude plan usage on the top bar (read from your Claude Code sign-in): off, or style a, b, c or d\nusage_style={}\n# usage percent that shows as a warning, and as critical\nusage_warn={}\nusage_crit={}\n# tab buttons hidden from the panel (the feature keeps working): media, radio, controls, today, stats, clipboard, shelf, apps, games, power, usage\ntabs_hidden={}\n",
+        "# Nock settings (1 = on, 0 = off)\nhover_expand={}\neq_animation={}\nclock_24h={}\nreserve_space={}\ntop_bar={}\n# buddy: 0 = off, 2 = cat, 5 = robot, 6 = ronin, 7 = courier, 8 = necromancer (1, 3 and 4 were retired and now give the robot)\nbuddy={}\n# fight scenes now and then (needs a buddy): 1 = on\nscenes={}\n# average minutes between scenes (1 to 60)\nscene_min={}\n# CPU and memory read-out on the top bar: 1 = on\nstats={}\n# top bar clock: 0 = digital, 1 = analog, 2 = binary, 3 = countdown to Friday\nclock_style={}\n# minutes between water reminders (0 = off)\nwater_min={}\n# after a focus session start a 5 minute break, then focus again: 1 = on\nauto_break={}\n# minutes between look-away reminders for your eyes (0 = off)\neye_min={}\n# a Start Menu shortcut so typing Nock in Windows search finds it: 1 = on\nstart_menu={}\n# hide the notch and bar while a full-screen app or game is in front: 1 = on\nfs_hide={}\n# keep the notch and bar hidden until the pointer touches the top edge: 1 = on\nauto_hide={}\n# fade the notch out while a window covers it, and back in when the window moves away: 1 = on\nsmart_hide={}\n# close the open panel when the pointer leaves it or another window comes to the front: 1 = on\nauto_close={}\n# smart notch hints (low battery, take a break after 90 min at the PC, link/code copied): 1 = on\nsmart={}\n# calendar link (Google: Settings > your calendar > Secret address in iCal format) for meeting hints; empty = off\ncalendar_url={}\n# a short chime with meeting, low battery and break hints: 1 = on\nsmart_sound={}\n# display for the notch and bar: 0 = primary, 2 = second display, and so on\nmonitor={}\n# extra beside the idle clock: 0 = off, 1 = tasks left, 2 = focus minutes today, 3 = CPU and RAM, 4 = next meeting\nidle_glance={}\n# progress line on the notch while a focus session runs: 1 = on\nidle_focus_bar={}\n# next meeting glance (idle_glance=4) shows meetings starting within this many hours (1 to 12)\nidle_meeting_hours={}\n# thin line along the bottom of the idle notch: how much of your workday has passed: 1 = on\nday_line={}\n# workday for the day line, in hours (0 to 24)\nday_start={}\nday_end={}\n# scroll up over the idle notch cycles time, date, tasks left and focus today: 1 = on\nidle_cycle={}\n# a state glyph on the notch: dot, ring (mic in use), amber square (battery low), arc (focus session): 1 = on\nstate_dot={}\n# now and then the buddy peeks over the bottom edge of the notch (robot and kitty): 1 = on\npeek={}\n# Radio tab (internet radio): 1 = shown, 0 = hidden\nradio={}\n# Claude plan usage on the top bar (read from your Claude Code sign-in): off, or style a, b, c or d\nusage_style={}\n# usage percent that shows as a warning, and as critical\nusage_warn={}\nusage_crit={}\n# text and mini bars show per-model limits too (Fable): 1 = on\nusage_bar_models={}\n# claude.ai organization for the optional session key (the key itself is stored encrypted in session.bin)\nusage_org={}\n# tab buttons hidden from the panel (the feature keeps working): media, radio, controls, today, stats, clipboard, shelf, apps, games, power, usage\ntabs_hidden={}\n",
         b(c.hover_expand),
         b(c.eq_animation),
         b(c.clock_24h),
@@ -414,6 +427,8 @@ pub fn save_config(c: &Config) {
         usage_style_name(c.usage_style),
         c.usage_warn,
         c.usage_crit,
+        b(c.usage_bar_models),
+        c.usage_org,
         c.tabs_hidden.join(",")
     );
     let _ = fs::write(data_dir().join("config.ini"), text);
@@ -925,7 +940,7 @@ mod usage_config_tests {
 
     #[test]
     fn default_config_has_the_usage_keys() {
-        for line in ["usage_style=a", "usage_warn=70", "usage_crit=90"] {
+        for line in ["usage_style=a", "usage_warn=70", "usage_crit=90", "usage_bar_models=1", "usage_org="] {
             assert!(DEFAULT_CONFIG.lines().any(|l| l == line), "{line}");
         }
     }
@@ -1062,6 +1077,19 @@ mod tab_config_tests {
         let back = load_config();
         assert_eq!(back.tabs_hidden, ["clipboard", "power"]);
         assert!(back.radio);
+        // U7: per-model limits default on; the organization only as a UUID
+        assert!(d.usage_bar_models && d.usage_org.is_empty());
+        let u = cfg_from("usage_bar_models=0\nusage_org=AAAAAAAA-0000-4000-8000-000000000001\n");
+        assert!(!u.usage_bar_models);
+        assert_eq!(u.usage_org, "aaaaaaaa-0000-4000-8000-000000000001");
+        assert_eq!(cfg_from("usage_org=../evil'\n").usage_org, "");
+        let mut c = cfg_from(DEFAULT_CONFIG);
+        c.usage_bar_models = false;
+        c.usage_org = "aaaaaaaa-0000-4000-8000-000000000001".into();
+        save_config(&c);
+        let back = load_config();
+        assert!(!back.usage_bar_models);
+        assert_eq!(back.usage_org, c.usage_org);
         // leave the default behind for any other test
         fs::write(data_dir().join("config.ini"), DEFAULT_CONFIG).unwrap();
     }

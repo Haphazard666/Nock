@@ -647,6 +647,9 @@ pub struct App {
     pub usage: crate::usage::Usage,
     /// When the Usage tab's Refresh was last clicked (it is off for 5 s after).
     pub usage_click: Option<Instant>,
+    /// The clipboard's sequence number when a session key was read from it: cleared after
+    /// the key is saved only if nothing was copied since.
+    pub key_clip_seq: Option<u32>,
     pub seek_frac: Option<f32>,
     tracking: bool,
 
@@ -854,6 +857,7 @@ impl App {
             stats: None,
             usage: Default::default(),
             usage_click: None,
+            key_clip_seq: None,
             cpu_prev: (0, 0),
             seek_frac: None,
             tracking: false,
@@ -1936,7 +1940,81 @@ impl App {
             crate::usage::trace(&format!("skip: backing off for {} s more", self.usage.backoff_until - now));
             return false;
         }
-        crate::usage::fetch(self.hwnd.0 as isize)
+        crate::usage::fetch(self.hwnd.0 as isize, crate::usage::key_setup(&self.cfg.usage_org))
+    }
+
+    /// Tray: show every limit on the Text and Mini bars, or 5-hour and weekly only.
+    pub fn toggle_usage_models(&mut self) {
+        self.cfg.usage_bar_models = !self.cfg.usage_bar_models;
+        store::save_config(&self.cfg);
+        self.render_bar();
+    }
+
+    /// Tray: take a claude.ai session key from the clipboard and check it with one request.
+    /// Nothing is stored until claude.ai accepts it ([`Self::on_usage_key`]).
+    pub fn paste_session_key(&mut self) {
+        let seq = sys::clipboard_seq();
+        let Some(key) = sys::clipboard_text(self.hwnd).as_deref().and_then(crate::usage::parse_session_key) else {
+            crate::usage::trace("session key: none on the clipboard");
+            self.key_note("No session key on the clipboard", "Copy the sessionKey cookie's value from claude.ai first.");
+            return;
+        };
+        if crate::usage::check_key(self.hwnd.0 as isize, key) {
+            self.key_clip_seq = Some(seq);
+            crate::usage::trace("session key: checking");
+        } else {
+            self.key_note("Key not accepted", "It could not be stored. Nothing was saved.");
+        }
+    }
+
+    /// Answer a tray "session key" command where it was given (a notification from the tray
+    /// icon) and on the notch.
+    fn key_note(&mut self, title: &'static str, text: &str) {
+        sys::tray_note(self.hwnd, title, text);
+        self.pill_alert(title, 6);
+    }
+
+    /// A session key check finished (`WM_USAGE_KEY`).
+    pub fn on_usage_key(&mut self) {
+        use crate::usage::KeyCheck;
+        let Some(v) = crate::usage::finish_key_check() else { return };
+        let seq = self.key_clip_seq.take();
+        match v {
+            KeyCheck::Accepted(org) => {
+                self.cfg.usage_org = org;
+                store::save_config(&self.cfg);
+                // the key leaves the clipboard, unless something else was copied meanwhile
+                if seq == Some(sys::clipboard_seq()) {
+                    sys::clear_clipboard(self.hwnd);
+                }
+                crate::usage::trace("session key saved");
+                self.key_note("Session key saved", "Used when the Claude Code sign-in has expired. Clipboard cleared.");
+                // the new key may be all there is: ask now, past any back-off
+                self.usage.backoff_until = 0;
+                if self.cfg.usage_style != 0 {
+                    self.usage_refresh();
+                }
+            }
+            KeyCheck::Refused => {
+                crate::usage::trace("session key: not accepted");
+                self.key_note("Key not accepted", "claude.ai refused it. Nothing was saved; the clipboard is unchanged.");
+            }
+            KeyCheck::Failed(why) => {
+                crate::usage::trace(&format!("session key: not checked ({why})"));
+                self.key_note("Key not accepted", "Could not reach claude.ai to check it. Nothing was saved.");
+            }
+        }
+    }
+
+    /// Tray: delete the stored session key.
+    pub fn forget_session_key(&mut self) {
+        crate::usage::forget_key();
+        self.cfg.usage_org.clear();
+        store::save_config(&self.cfg);
+        self.usage.key_error = None;
+        crate::usage::trace("session key forgotten");
+        self.key_note("Session key forgotten", "The stored key was deleted.");
+        self.render_bar();
     }
 
     /// A usage fetch finished (`WM_USAGE`). Keeps the last good data when it failed.
@@ -3641,6 +3719,10 @@ impl App {
         };
         if self.ignore_clip.as_deref() == Some(text.as_str()) {
             self.ignore_clip = None;
+            return;
+        }
+        // a claude.ai session key is a full sign-in: never kept in the history or shown
+        if crate::usage::parse_session_key(&text).is_some() {
             return;
         }
         if text.trim().is_empty() {
@@ -5396,6 +5478,189 @@ mod preview {
         buddy_shot("buddy_courier_say", 7, 1, 4, 1.0, Some("Delivery's late. Again."));
         buddy_shot("buddy_necro_say", 8, 1, 4, 1.0, Some("Death is a pause."));
         std::fs::write(format!("{dir}/coords.json"), format!("{{\n  \"bar\": {{ {} }},\n  \"tabs\": {{ {} }}\n}}", hits.join(", "), tabs.join(", "))).unwrap();
+    }
+
+    /// U7: the chip with per-model limits on and off at three screen widths, and the Usage tab
+    /// and tooltip with each source.
+    /// PREVIEW_DIR=... cargo test preview::render_usage_u7 -- --ignored
+    #[test]
+    #[ignore]
+    fn render_usage_u7() {
+        use crate::bar::{Bar, BarAct, BAR_H};
+        use crate::pop::Pop;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
+        let scale = 2.0f32;
+        let save = |name: &str, x0: i32, w: i32, h: i32, stride: i32, buf: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(w as u32).to_le_bytes());
+            out.extend_from_slice(&(h as u32).to_le_bytes());
+            for y in 0..h {
+                let row = ((y * stride + x0) * 4) as usize;
+                out.extend_from_slice(&buf[row..row + (w * 4) as usize]);
+            }
+            std::fs::write(format!("{dir}/{name}.raw"), out).unwrap();
+        };
+        let mut a = App::new(HWND::default(), scale).expect("app");
+        a.cfg.top_bar = true;
+        a.hidden = false;
+        a.has_volume = true;
+        a.radios.wifi = Some(true);
+        a.radios.bluetooth = Some(true);
+        a.stats = Some((6, 49));
+        let bar_h = (BAR_H * scale).round() as i32;
+        let now = crate::usage::now_utc();
+        // the right half of the bar: from the notch to the screen edge. With the CPU / RAM
+        // read-out on and off (it takes the room the usage chip would use), and at 2560 (Yuval's
+        // display) beside the three narrow widths. Light theme at 2560 only.
+        for (stats_name, stats) in [("stats", Some((6u32, 49u32))), ("nostats", None)] {
+        a.stats = stats;
+        for width in [1440.0f32, 1520.0, 1600.0, 2560.0] {
+            a.mon = RECT { left: 0, top: 0, right: (width * scale) as i32, bottom: (900.0 * scale) as i32 };
+            let crop_w = ((width / 2.0) * scale) as i32;
+            for (theme, light) in [("dark", false), ("light", true)] {
+                if light && (width < 2000.0 || stats.is_none()) {
+                    continue;
+                }
+                a.bar = Bar::new(HWND::default(), a.mon.right, scale);
+                {
+                    let b = a.bar.as_mut().unwrap();
+                    b.app_name = "Visual Studio Code".into();
+                    b.battery = Some((89, false));
+                    b.light = light;
+                }
+                for (sname, style) in [("a_text", 1u8), ("b_bars", 2)] {
+                    for (mname, models) in [("models_on", true), ("models_off", false)] {
+                        a.cfg.usage_style = style;
+                        a.cfg.usage_bar_models = models;
+                        a.usage = crate::usage::fixture("keysource", now).unwrap();
+                        a.render_bar();
+                        let (bw, _bh, buf) = a.bar.as_ref().unwrap().snapshot();
+                        save(&format!("{theme}_{}_{stats_name}_{sname}_{mname}", width as i32), a.mon.right - crop_w, crop_w, bar_h, bw, &buf);
+                    }
+                }
+            }
+        }
+        }
+        a.cfg.usage_style = 1;
+        a.cfg.usage_bar_models = true;
+        a.mon = RECT { left: 0, top: 0, right: (1920.0 * scale) as i32, bottom: (1080.0 * scale) as i32 };
+        for (theme, light) in [("dark", false), ("light", true)] {
+            a.bar = Bar::new(HWND::default(), a.mon.right, scale);
+            a.bar.as_mut().unwrap().light = light;
+            a.pop = Pop::new(HWND::default(), scale);
+            for state in ["normal", "keysource", "bothfail"] {
+                a.usage = crate::usage::fixture(state, now).unwrap();
+                {
+                    let p = a.pop.as_mut().unwrap();
+                    p.kind = Some(BarAct::Usage);
+                    p.tip = true;
+                }
+                a.render_pop();
+                let (_w, h, stride, buf) = a.pop.as_ref().unwrap().demo_snapshot(scale);
+                save(&format!("{theme}_tooltip_{state}"), 0, (300.0 * scale) as i32, h, stride, &buf);
+            }
+        }
+        // the Usage tab's footer names the source
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.page = Page::Usage;
+        a.snap_tab();
+        let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+        for state in ["normal", "keysource", "bothfail"] {
+            a.usage = crate::usage::fixture(state, now).unwrap();
+            a.gfx.begin(pw, ph).unwrap();
+            let mut hits = Vec::new();
+            crate::ui::draw(&a, EXP_W, EXP_H, &mut hits);
+            let _ = a.gfx.end();
+            let (bw, _bh, buf) = a.gfx.snapshot();
+            save(&format!("panel_usage_tab_{state}"), 0, pw, ph, bw, &buf);
+        }
+    }
+
+    /// U5: the loud stale state: chip, tooltip (dark and light) and the Usage tab.
+    /// PREVIEW_DIR=... cargo test preview::render_usage_u5 -- --ignored
+    #[test]
+    #[ignore]
+    fn render_usage_u5() {
+        use crate::bar::{Bar, BarAct, BAR_H};
+        use crate::pop::Pop;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
+        let scale = 2.0f32;
+        let save = |name: &str, x0: i32, w: i32, h: i32, stride: i32, buf: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(w as u32).to_le_bytes());
+            out.extend_from_slice(&(h as u32).to_le_bytes());
+            for y in 0..h {
+                let row = ((y * stride + x0) * 4) as usize;
+                out.extend_from_slice(&buf[row..row + (w * 4) as usize]);
+            }
+            std::fs::write(format!("{dir}/{name}.raw"), out).unwrap();
+        };
+        let mut a = App::new(HWND::default(), scale).expect("app");
+        a.mon = RECT { left: 0, top: 0, right: (1920.0 * scale) as i32, bottom: (1080.0 * scale) as i32 };
+        a.cfg.top_bar = true;
+        a.hidden = false;
+        a.has_volume = true;
+        a.radios.wifi = Some(true);
+        a.radios.bluetooth = Some(true);
+        a.stats = Some((6, 49));
+        let bar_h = (BAR_H * scale).round() as i32;
+        let crop_w = (760.0 * scale) as i32;
+        let now = crate::usage::now_utc();
+        for (theme, light) in [("dark", false), ("light", true)] {
+            a.bar = Bar::new(HWND::default(), a.mon.right, scale);
+            {
+                let b = a.bar.as_mut().unwrap();
+                b.app_name = "Visual Studio Code".into();
+                b.battery = Some((89, false));
+                b.light = light;
+            }
+            for (sname, style) in [("a_text", 1u8), ("b_bars", 2), ("c_ring", 3)] {
+                for state in ["stale", "stale15h"] {
+                    a.cfg.usage_style = style;
+                    a.usage = crate::usage::fixture(state, now).unwrap();
+                    a.render_bar();
+                    let (bw, _bh, buf) = a.bar.as_ref().unwrap().snapshot();
+                    save(&format!("{theme}_bar_{sname}_{state}"), a.mon.right - crop_w, crop_w, bar_h, bw, &buf);
+                }
+            }
+            a.cfg.usage_style = 1;
+            a.pop = Pop::new(HWND::default(), scale);
+            for state in ["stale", "stale15h", "nodata"] {
+                a.usage = crate::usage::fixture(state, now).unwrap();
+                {
+                    let p = a.pop.as_mut().unwrap();
+                    p.kind = Some(BarAct::Usage);
+                    p.tip = true;
+                }
+                a.render_pop();
+                let (_w, h, stride, buf) = a.pop.as_ref().unwrap().demo_snapshot(scale);
+                save(&format!("{theme}_tooltip_{state}"), 0, (300.0 * scale) as i32, h, stride, &buf);
+            }
+        }
+        // the Usage tab (always on the black panel)
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.page = Page::Usage;
+        a.snap_tab();
+        let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+        for state in ["normal", "stale", "stale15h", "nodata"] {
+            a.usage = crate::usage::fixture(state, now).unwrap();
+            a.gfx.begin(pw, ph).unwrap();
+            let mut hits = Vec::new();
+            crate::ui::draw(&a, EXP_W, EXP_H, &mut hits);
+            let _ = a.gfx.end();
+            let (bw, _bh, buf) = a.gfx.snapshot();
+            save(&format!("panel_usage_tab_{state}"), 0, pw, ph, bw, &buf);
+        }
     }
 
     /// U4: the light theme (chip in every state and style, tooltip) and the product split.
