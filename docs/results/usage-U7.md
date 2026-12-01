@@ -107,6 +107,15 @@ With CPU/RAM off, 1520 and 1600 fit all three. The CPU/RAM read-out takes the ro
 - `{dark,light}_tooltip_{normal,keysource,bothfail}`.
 - `panel_usage_tab_{normal,keysource,bothfail}`: the footer shows each source, and `bothfail` shows the banner naming both.
 
+## Install (daily build)
+
+- Stopped Nock and backed up `%LOCALAPPDATA%\Programs\Nock\nock.exe` as `nock.exe.bak-u5b` (1,429,504 bytes, the U4 build).
+- Copied the build from main (1,458,688 bytes, same hash as `target\release`) and started it on the real profile.
+- On start, Nock added `usage_bar_models=1` and an empty `usage_org=` to `config.ini`, as it does for any new setting. Nothing else changed.
+- The live bar right after showed `5h 1% · Wk 57% · Fable 15%`, from the Claude Code sign-in.
+- No session key is stored in the daily profile.
+- Rollback: stop Nock, run `Copy-Item $env:LOCALAPPDATA\Programs\Nock\nock.exe.bak-u5b $env:LOCALAPPDATA\Programs\Nock\nock.exe -Force`, then start Nock.
+
 ## Gate
 
 - `cargo build --release`: 0 warnings.
