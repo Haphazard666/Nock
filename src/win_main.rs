@@ -472,7 +472,7 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
         if let Ok(sub) = CreatePopupMenu() {
             // one checkbox per tab, in tab order; the last tab can't be unticked, and a tab
             // there is no room for is greyed out
-            let (items, full) = app::tab_menu(&a.pages());
+            let (items, full) = app::tab_menu(&a.row_pages(), &a.tab_px());
             for (i, it) in items.iter().enumerate() {
                 let mut flags = MF_STRING | if it.shown { MF_CHECKED } else { MF_UNCHECKED };
                 if !it.enabled {

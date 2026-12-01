@@ -440,19 +440,44 @@ const TAB_ROW: (f32, f32) = (46.0, EXP_W - 46.0);
 /// The smallest gap between two tabs.
 const TAB_MIN_GAP: f32 = 2.0;
 
+/// Every tab button's width (in `PAGES` order): its label measured with the font the row is
+/// drawn in (`small`), at this Gfx's scale, plus padding. The Radio tab is an icon.
+/// (U3 guessed the text width from letter counts; real labels were wider, so a row the
+/// picker allowed ran onto the pin and the collapse button.)
+pub fn measure_tabs(g: &Gfx) -> [f32; 11] {
+    let mut w = [0.0; 11];
+    for (i, p) in crate::app::PAGES.iter().enumerate() {
+        w[i] = if *p == Page::Radio { 32.0 } else { g.text_width(tab_label(*p), &g.fonts.small).ceil() + 16.0 };
+    }
+    w
+}
+
+/// A tab's button width from [`measure_tabs`].
+pub type TabPx = [f32; 11];
+
+fn tab_w(px: &TabPx, p: Page) -> f32 {
+    px[crate::app::PAGES.iter().position(|q| *q == p).unwrap_or(0)]
+}
+
 /// Each tab's width in the row.
-fn tab_widths(pages: &[Page]) -> Vec<f32> {
-    // rough text width: narrow letters count less, so the gaps between tabs look even
-    let text_w = |s: &str| -> f32 {
-        s.chars().map(|c| match c { 'i' | 'l' | 't' | 'f' | 'j' | 'r' | 'I' => 3.4, 'm' | 'w' | 'M' | 'W' => 9.6, _ => 6.7 }).sum()
-    };
-    pages.iter().map(|p| if *p == Page::Radio { 32.0 } else { text_w(tab_label(*p)) + 16.0 }).collect()
+fn tab_widths(pages: &[Page], px: &TabPx) -> Vec<f32> {
+    pages.iter().map(|p| tab_w(px, *p)).collect()
 }
 
 /// Do these tabs fit the row at the smallest gap, clear of the pin and collapse buttons?
-pub fn tab_row_fits(pages: &[Page]) -> bool {
-    let total: f32 = tab_widths(pages).iter().sum::<f32>() + TAB_MIN_GAP * (pages.len().max(1) as f32 - 1.0);
+pub fn tab_row_fits(pages: &[Page], px: &TabPx) -> bool {
+    let total: f32 = tab_widths(pages, px).iter().sum::<f32>() + TAB_MIN_GAP * (pages.len().max(1) as f32 - 1.0);
     total <= TAB_ROW.1 - TAB_ROW.0 + 0.01
+}
+
+/// The tabs that are drawn: `shown` (from config) with tabs dropped from the end until the
+/// row fits. The first always stays. Config is left as it is.
+pub fn fit_row(shown: &[Page], px: &TabPx) -> Vec<Page> {
+    let mut row = shown.to_vec();
+    while row.len() > 1 && !tab_row_fits(&row, px) {
+        row.pop();
+    }
+    row
 }
 
 /// The name a tab has in the tray's Tabs menu (the Radio tab's button is an icon).
@@ -464,8 +489,8 @@ pub fn tab_menu_label(p: Page) -> &'static str {
 }
 
 /// Where each of these tabs sits in the top row, in the same order.
-pub fn tab_rects(pages: &[Page]) -> Vec<Rect> {
-    let widths = tab_widths(pages);
+pub fn tab_rects(pages: &[Page], px: &TabPx) -> Vec<Rect> {
+    let widths = tab_widths(pages, px);
     let total: f32 = widths.iter().sum();
     let (left, right) = TAB_ROW;
     let gap = ((right - left - total) / (pages.len().max(2) as f32 - 1.0)).clamp(TAB_MIN_GAP, 12.0);
@@ -497,8 +522,8 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
     // the active-tab highlight slides from tab to tab; each label takes the accent
     // colour in proportion to how much of the highlight is behind it
-    let pages = a.pages();
-    let rects = tab_rects(&pages);
+    let pages = a.row_pages();
+    let rects = tab_rects(&pages, &a.tab_px());
     let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
     if a.tab_w > 0.5 {
         g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));
