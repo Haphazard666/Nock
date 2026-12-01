@@ -858,7 +858,7 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Some(r) => {
             let bar = Rect::new(l, 22.0, EXP_W - 2.0 * l, 22.0);
             g.fill_rrect(bar, 6.0, U_STALE_BAR.fade(ca));
-            let text = stale_banner(r, snap.map(|s| s.fetched_at), now);
+            let text = stale_banner(r, a.usage.key_error, snap.map(|s| s.fetched_at), now);
             let inner = bar.w - 20.0;
             let font = if g.text_width(&text, &f.small) <= inner { &f.small } else { &f.tiny };
             g.text(&text, Rect::new(bar.x + 10.0, bar.y, inner, bar.h), font, U_AMBER.fade(ca), Align::Left);
@@ -950,7 +950,8 @@ fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
 
     // footer: source and the refresh button (off for 5 s after a click)
-    g.text("Source: claude.ai account \u{00B7} every 2 min", Rect::new(l, 182.0, 360.0, 18.0), &f.tiny, T2.fade(ca), Align::Left);
+    let source = snap.map(|s| s.source).unwrap_or_default();
+    g.text(&format!("{} \u{00B7} every 2 min", source.text()), Rect::new(l, 182.0, 360.0, 18.0), &f.tiny, T2.fade(ca), Align::Left);
     let btn = Rect::new(EXP_W - 24.0 - 76.0, 179.0, 76.0, 24.0);
     let ready = a.usage_refresh_ready();
     if ready {

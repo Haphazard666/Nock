@@ -10,12 +10,22 @@
 //! holds no secret), in a log or in config. Nock never refreshes the token: when it has
 //! expired the last good data stays, marked stale, until Claude Code refreshes it.
 //!
+//! Optional fallback: a claude.ai session key the user pasted (tray > Claude usage > Use
+//! session key from clipboard). It is kept only in `session.bin` in Nock's data folder,
+//! encrypted with DPAPI for the current Windows user. When the Claude Code token is missing,
+//! expired or answered 401 and a key is stored, the same script decrypts the key itself and
+//! asks `claude.ai/api/organizations/{org}/usage` through Windows' own curl.exe, the cookie
+//! passed on curl's stdin (`--config -`), never on a command line. Windows PowerShell's own
+//! HTTP gets a Cloudflare challenge on claude.ai; curl.exe (Schannel) gets through.
+//!
 //! Script output, one line each:
 //!   `PLAN|<subscriptionType>|<rateLimitTier>`   (non-secret, from the credentials file)
 //!   `ERR|missing` / `ERR|expired`
 //!   `HTTP|<status>|<Retry-After>`               (the server answered with an error)
 //!   `NET|<message>`                              (no answer)
-//!   `BODY|<json>`                                (the last line: the response body)
+//!   `BODY|<json>`                                (the response body)
+//! and, after `SRC|key` when the session key was tried, the same for it:
+//!   `KERR|unreadable`, `KNET|<message>`, `KHTTP|<status>|<Retry-After>`, `KBODY|<json>`
 
 // The pace, forecast and countdown helpers and some fields are read only by the U2/U3 UI.
 #![allow(dead_code)]
@@ -75,6 +85,28 @@ pub struct UsageSnapshot {
     pub plan: Option<String>,
     /// When Nock received it, UTC epoch seconds.
     pub fetched_at: i64,
+    /// Which sign-in it was read with.
+    pub source: Source,
+}
+
+/// Where a snapshot came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Source {
+    /// Claude Code's own sign-in (`.credentials.json`): the primary source.
+    #[default]
+    ClaudeCode,
+    /// The claude.ai session key the user pasted: the optional fallback.
+    SessionKey,
+}
+
+impl Source {
+    /// The footer and tooltip line: "Source: Claude Code sign-in".
+    pub fn text(self) -> &'static str {
+        match self {
+            Source::ClaudeCode => "Source: Claude Code sign-in",
+            Source::SessionKey => "Source: browser session key",
+        }
+    }
 }
 
 /// Why the shown data may be out of date.
@@ -119,12 +151,25 @@ pub struct Fetched {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
+    /// Why the Claude Code sign-in gave nothing.
     pub reason: StaleReason,
     pub status: Option<u16>,
     /// Seconds, from the Retry-After header.
     pub retry_after: Option<i64>,
     /// Short detail for the debug log (never holds a secret).
     pub detail: String,
+    /// Why the session key gave nothing too, when one is stored and was tried.
+    pub key: Option<KeyFailure>,
+}
+
+/// The session key's half of a failed fetch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyFailure {
+    /// `Expired` = 401/403 (the key was refused), `Missing` = the stored file can't be
+    /// decrypted, else as for the token.
+    pub reason: StaleReason,
+    pub status: Option<u16>,
+    pub retry_after: Option<i64>,
 }
 
 /// The state the UI reads: the last good snapshot and how fresh it is.
@@ -134,6 +179,8 @@ pub struct Usage {
     pub snap: Option<UsageSnapshot>,
     /// The last fetch's failure, cleared by the next success.
     pub error: Option<StaleReason>,
+    /// The session key's failure in that fetch, when one is stored and was tried.
+    pub key_error: Option<StaleReason>,
     /// No automatic fetch before this time (UTC epoch seconds) after 429 / 5xx / refusal.
     pub backoff_until: i64,
     /// Failures in a row that set a back-off.
@@ -167,19 +214,26 @@ impl Usage {
                 }
                 self.snap = Some(s);
                 self.error = None;
+                self.key_error = None;
                 self.fails = 0;
                 self.backoff_until = 0;
             }
             Err(e) => {
                 self.error = Some(e.reason);
+                self.key_error = e.key.as_ref().map(|k| k.reason);
                 if let (Some(s), Some(p)) = (self.snap.as_mut(), f.plan) {
                     s.plan = Some(p);
                 }
-                let backs_off = matches!(e.reason, StaleReason::RateLimited | StaleReason::Server | StaleReason::Rejected);
+                // the last source asked decides the back-off (the key, when it was tried)
+                let (reason, retry_after) = match &e.key {
+                    Some(k) => (k.reason, k.retry_after),
+                    None => (e.reason, e.retry_after),
+                };
+                let backs_off = matches!(reason, StaleReason::RateLimited | StaleReason::Server | StaleReason::Rejected);
                 if backs_off {
                     self.fails += 1;
                     let doubling = (POLL_MS as i64 / 1000) << self.fails.min(6);
-                    let wait = e.retry_after.filter(|s| *s > 0).unwrap_or(doubling).min(MAX_BACKOFF_SECS);
+                    let wait = retry_after.filter(|s| *s > 0).unwrap_or(doubling).min(MAX_BACKOFF_SECS);
                     self.backoff_until = now + wait;
                 } else {
                     self.fails = 0;
@@ -195,24 +249,42 @@ impl Usage {
 static BUSY: AtomicBool = AtomicBool::new(false);
 static DONE: Mutex<Option<Fetched>> = Mutex::new(None);
 
+/// The stored session key to fall back on: its organization and its encrypted file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeySetup {
+    pub org: String,
+    pub file: std::path::PathBuf,
+}
+
+/// The fallback to use, if the user stored a key and an organization for it.
+pub fn key_setup(org: &str) -> Option<KeySetup> {
+    let org = clean_org(org)?;
+    let file = key_path();
+    file.is_file().then_some(KeySetup { org, file })
+}
+
 /// Start one fetch on a short-lived thread unless one is already running. When it ends,
 /// the result waits in [`take`] and `WM_USAGE` is posted to `hwnd`. False if one was running.
-pub fn fetch(hwnd: isize) -> bool {
+pub fn fetch(hwnd: isize, key: Option<KeySetup>) -> bool {
     if BUSY.swap(true, Ordering::SeqCst) {
         return false;
     }
     std::thread::spawn(move || {
-        let out = crate::sys::powershell(&script()).unwrap_or_default();
+        let out = crate::sys::powershell(&script(key.as_ref())).unwrap_or_default();
         let f = parse_output(&out, now_utc());
         *DONE.lock().unwrap() = Some(f);
         BUSY.store(false, Ordering::SeqCst);
-        unsafe {
-            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_USAGE, WPARAM(0), LPARAM(0));
-        }
+        post(hwnd, WM_USAGE);
     });
     true
+}
+
+fn post(hwnd: isize, msg: u32) {
+    unsafe {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// The finished fetch, if the UI has not taken it yet.
@@ -220,41 +292,102 @@ pub fn take() -> Option<Fetched> {
     DONE.lock().unwrap().take()
 }
 
-/// The PowerShell script. It holds no secret: it reads the token from the file itself and
-/// drops it right after the request.
-fn script() -> String {
+/// `s` inside a PowerShell single-quoted string.
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// The lines every script starts with, and `K`: the one function that touches the session
+/// key. It decrypts `$kf` itself, passes the cookie to curl.exe on stdin (curl's `--config -`)
+/// and drops it; the key is never an argument, never written anywhere, never printed.
+/// Output: `KERR|unreadable`, `KNET|...`, `KHTTP|<status>|<Retry-After>` or `KBODY|<json>`.
+fn script_head() -> String {
     format!(
         r#"$ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
 function C($v){{ ("$v" -replace '[|\r\n\t]',' ').Trim() }}
-$f=Join-Path $env:USERPROFILE '.claude\.credentials.json'
-if(-not (Test-Path -LiteralPath $f)){{ 'ERR|missing'; exit }}
-try {{ $o=(Get-Content -Raw -Encoding UTF8 -LiteralPath $f | ConvertFrom-Json).claudeAiOauth }} catch {{ 'ERR|missing'; exit }}
-if(-not $o -or -not $o.accessToken){{ 'ERR|missing'; exit }}
-'PLAN|'+(C $o.subscriptionType)+'|'+(C $o.rateLimitTier)
-if($o.expiresAt -and ([int64]$o.expiresAt -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())){{ 'ERR|expired'; exit }}
-$h=@{{'Authorization'='Bearer '+$o.accessToken;'anthropic-beta'='oauth-2025-04-20';'anthropic-version'='2023-06-01';'User-Agent'='Nock/{ver}';'Accept'='application/json'}}
-$o=$null
-try {{
-  $r=Invoke-WebRequest -UseBasicParsing -Uri '{URL}' -Headers $h -TimeoutSec 15
-  $h=$null
-  'BODY|'+[Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
-}} catch {{
-  $h=$null
-  $resp=$_.Exception.Response
-  if($resp){{ 'HTTP|'+[int]$resp.StatusCode+'|'+(C $resp.Headers['Retry-After']) }} else {{ 'NET|'+(C $_.Exception.Message) }}
+function K($u,$org,$kf){{
+  try {{
+    Add-Type -AssemblyName System.Security
+    $k=[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($kf),[Text.Encoding]::UTF8.GetBytes('{ENTROPY}'),'CurrentUser'))
+  }} catch {{ 'KERR|unreadable'; return }}
+  if($k -notmatch '^[A-Za-z0-9_\-]{{20,}}$'){{ $k=$null; 'KERR|unreadable'; return }}
+  $c='header = "Cookie: sessionKey='+$k
+  $k=$null
+  if($org){{ $c+='; lastActiveOrg='+$org }}
+  $c+='"'
+  $ErrorActionPreference='Continue'
+  # curl reads stdin as plain text: no byte-order mark in front of the config line (with
+  # Windows' UTF-8 option on, the console's input encoding writes one)
+  try {{ [Console]::InputEncoding=New-Object Text.UTF8Encoding $false }} catch {{}}
+  $OutputEncoding=New-Object Text.UTF8Encoding $false
+  $out=@($c | & (Join-Path $env:SystemRoot 'System32\curl.exe') -s --max-time 20 --config - -H 'User-Agent: Nock/{ver}' -H 'Accept: application/json' -w "`nKHTTP|%{{http_code}}|%header{{retry-after}}" $u 2>$null)
+  $x=$LASTEXITCODE
+  $c=$null
+  $ErrorActionPreference='Stop'
+  if($x -ne 0 -or $out.Count -eq 0){{ 'KNET|curl exit '+$x; return }}
+  $last=[string]$out[-1]
+  $body=''
+  if($out.Count -gt 1){{ $body=($out[0..($out.Count-2)] -join ' ') }}
+  if($last -match '^KHTTP\|200\|'){{ 'KBODY|'+$body }} else {{ $last }}
 }}
 "#,
         ver = env!("CARGO_PKG_VERSION"),
     )
 }
 
+/// The fetch script. It holds no secret: it reads the token and the key from their files
+/// itself and drops them right after the request. The key is only tried when the token
+/// gave nothing (`ERR|...` or 401).
+fn script(key: Option<&KeySetup>) -> String {
+    let mut s = script_head();
+    s += &format!(
+        r#"function CC {{
+  $f=Join-Path $env:USERPROFILE '.claude\.credentials.json'
+  if(-not (Test-Path -LiteralPath $f)){{ 'ERR|missing'; return }}
+  try {{ $o=(Get-Content -Raw -Encoding UTF8 -LiteralPath $f | ConvertFrom-Json).claudeAiOauth }} catch {{ 'ERR|missing'; return }}
+  if(-not $o -or -not $o.accessToken){{ 'ERR|missing'; return }}
+  'PLAN|'+(C $o.subscriptionType)+'|'+(C $o.rateLimitTier)
+  if($o.expiresAt -and ([int64]$o.expiresAt -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())){{ 'ERR|expired'; return }}
+  $h=@{{'Authorization'='Bearer '+$o.accessToken;'anthropic-beta'='oauth-2025-04-20';'anthropic-version'='2023-06-01';'User-Agent'='Nock/{ver}';'Accept'='application/json'}}
+  $o=$null
+  try {{
+    $r=Invoke-WebRequest -UseBasicParsing -Uri '{URL}' -Headers $h -TimeoutSec 15
+    $h=$null
+    'BODY|'+[Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
+  }} catch {{
+    $h=$null
+    $resp=$_.Exception.Response
+    if($resp){{ 'HTTP|'+[int]$resp.StatusCode+'|'+(C $resp.Headers['Retry-After']) }} else {{ 'NET|'+(C $_.Exception.Message) }}
+  }}
+}}
+$cc=@(CC)
+$cc
+"#,
+        ver = env!("CARGO_PKG_VERSION"),
+    );
+    if let Some(k) = key {
+        let url = format!("https://claude.ai/api/organizations/{}/usage", k.org);
+        s += &format!(
+            "if(($cc -match '^ERR\\|') -or ($cc -match '^HTTP\\|401\\|')){{\n  'SRC|key'\n  K {} {} {}\n}}\n",
+            ps_quote(&url),
+            ps_quote(&k.org),
+            ps_quote(&k.file.to_string_lossy())
+        );
+    }
+    s
+}
+
 /// Turn the script's output into a result. `now` becomes the snapshot's `fetched_at`.
+/// When the session key was tried, its answer wins if it is good; otherwise the token's
+/// failure stays the main reason and the key's is added to it.
 pub fn parse_output(out: &str, now: i64) -> Fetched {
     let mut plan = None;
-    let fail = |reason, status, retry_after, detail: &str| Failure { reason, status, retry_after, detail: detail.chars().take(120).collect() };
+    let fail = |reason, status, retry_after, detail: &str| Failure { reason, status, retry_after, detail: detail.chars().take(120).collect(), key: None };
     let mut result = Err(fail(StaleReason::Network, None, None, "no output"));
+    let mut key: Option<Result<UsageSnapshot, KeyFailure>> = None;
+    let kfail = |reason, status, retry_after| Err(KeyFailure { reason, status, retry_after });
     for line in out.lines() {
         let line = line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("PLAN|") {
@@ -264,15 +397,8 @@ pub fn parse_output(out: &str, now: i64) -> Fetched {
             let reason = if rest.trim() == "expired" { StaleReason::Expired } else { StaleReason::Missing };
             result = Err(fail(reason, None, None, rest));
         } else if let Some(rest) = line.strip_prefix("HTTP|") {
-            let (code, ra) = rest.split_once('|').unwrap_or((rest, ""));
-            let code = code.trim().parse::<u16>().unwrap_or(0);
-            let reason = match code {
-                401 => StaleReason::Expired,
-                429 => StaleReason::RateLimited,
-                500..=599 => StaleReason::Server,
-                _ => StaleReason::Rejected,
-            };
-            result = Err(fail(reason, Some(code), ra.trim().parse::<i64>().ok(), &format!("HTTP {code}")));
+            let (code, ra) = http_parts(rest);
+            result = Err(fail(status_reason(code, StaleReason::Expired), Some(code), ra, &format!("HTTP {code}")));
         } else if let Some(rest) = line.strip_prefix("NET|") {
             result = Err(fail(StaleReason::Network, None, None, rest));
         } else if let Some(body) = line.strip_prefix("BODY|") {
@@ -280,9 +406,239 @@ pub fn parse_output(out: &str, now: i64) -> Fetched {
                 Some(s) => Ok(s),
                 None => Err(fail(StaleReason::Rejected, Some(200), None, "unreadable response")),
             };
+        } else if line.starts_with("SRC|key") {
+            key = Some(kfail(StaleReason::Network, None, None));
+        } else if line.starts_with("KERR|") {
+            key = Some(kfail(StaleReason::Missing, None, None));
+        } else if line.starts_with("KNET|") {
+            key = Some(kfail(StaleReason::Network, None, None));
+        } else if let Some(rest) = line.strip_prefix("KHTTP|") {
+            let (code, ra) = http_parts(rest);
+            // 401 and 403: the key was refused (claude.ai answers 403 for a bad key)
+            let reason = if code == 403 { StaleReason::Expired } else { status_reason(code, StaleReason::Expired) };
+            key = Some(kfail(reason, Some(code), ra));
+        } else if let Some(body) = line.strip_prefix("KBODY|") {
+            key = Some(match json::parse(body).and_then(|j| parse_body(&j, now)) {
+                Some(s) => Ok(UsageSnapshot { source: Source::SessionKey, ..s }),
+                None => kfail(StaleReason::Rejected, Some(200), None),
+            });
         }
     }
-    Fetched { plan, result }
+    match (result, key) {
+        (Ok(s), _) => Fetched { plan, result: Ok(s) },
+        (Err(_), Some(Ok(s))) => Fetched { plan, result: Ok(s) },
+        (Err(mut e), Some(Err(k))) => {
+            e.key = Some(k);
+            Fetched { plan, result: Err(e) }
+        }
+        (Err(e), None) => Fetched { plan, result: Err(e) },
+    }
+}
+
+/// `<status>|<Retry-After>` -> (status, seconds).
+fn http_parts(rest: &str) -> (u16, Option<i64>) {
+    let (code, ra) = rest.split_once('|').unwrap_or((rest, ""));
+    (code.trim().parse::<u16>().unwrap_or(0), ra.trim().parse::<i64>().ok())
+}
+
+fn status_reason(code: u16, on_401: StaleReason) -> StaleReason {
+    match code {
+        401 => on_401,
+        429 => StaleReason::RateLimited,
+        500..=599 => StaleReason::Server,
+        _ => StaleReason::Rejected,
+    }
+}
+
+// --------------------------------------------------------- session key
+//
+// The optional claude.ai session key. Pasted from the clipboard, checked with one request
+// (the organization list), then kept DPAPI-encrypted in `session.bin`. The plain key is in
+// Nock's memory only between reading the clipboard and encrypting it, and is wiped then.
+
+/// WM_APP + 18: a session key check finished; the result waits in [`take_key_check`].
+pub const WM_USAGE_KEY: u32 = 0x8000 + 18;
+
+/// Extra secret mixed into the DPAPI encryption, so another program running as the user
+/// can't decrypt the file by just calling DPAPI with no entropy.
+const ENTROPY: &str = "Nock session key";
+
+/// The encrypted key.
+pub fn key_path() -> std::path::PathBuf {
+    crate::store::data_dir().join("session.bin")
+}
+
+/// A key being checked; becomes `session.bin` when claude.ai accepts it.
+fn pending_path() -> std::path::PathBuf {
+    crate::store::data_dir().join("session.new.bin")
+}
+
+pub fn has_key() -> bool {
+    key_path().is_file()
+}
+
+/// Delete the stored key (tray > Forget session key). True when there was one.
+pub fn forget_key() -> bool {
+    let p = key_path();
+    let had = p.is_file();
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(pending_path());
+    had
+}
+
+/// The session key in clipboard text: a bare key, or a cookie string holding
+/// `sessionKey=...` (as DevTools copies it). Trimmed; None when it doesn't look like one.
+pub fn parse_session_key(text: &str) -> Option<String> {
+    let t = text.trim();
+    let raw = match t.find("sessionKey=") {
+        Some(i) => {
+            let v = &t[i + "sessionKey=".len()..];
+            let end = v.find([';', ' ', '\t', '\r', '\n', ',']).unwrap_or(v.len());
+            v[..end].trim_matches('"')
+        }
+        None => t,
+    };
+    let ok = raw.starts_with("sk-ant-") && raw.len() >= 40 && raw.len() <= 512 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then(|| raw.to_string())
+}
+
+/// An organization id as it may be used in a URL and config: a UUID, lowercased.
+pub fn clean_org(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_lowercase();
+    let ok = s.len() == 36
+        && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() });
+    ok.then_some(s)
+}
+
+/// The organization to read usage for, from claude.ai's organization list (the same choice
+/// as the reference widget, without its extra bootstrap call): the ones with the `chat`
+/// capability (else all), then a paid plan, then the most capabilities; the first on a tie.
+pub fn pick_org(list: &Json) -> Option<String> {
+    let orgs: Vec<&Json> = list.arr()?.iter().filter(|o| o.get("uuid").and_then(Json::str).and_then(clean_org).is_some()).collect();
+    let caps = |o: &Json| -> Vec<String> { o.get("capabilities").and_then(Json::arr).unwrap_or(&[]).iter().filter_map(|c| c.str().map(str::to_string)).collect() };
+    let chat: Vec<&Json> = orgs.iter().copied().filter(|o| caps(o).iter().any(|c| c == "chat")).collect();
+    let pool = if chat.is_empty() { orgs } else { chat };
+    let rank = |o: &Json| {
+        let tier = o.get("rate_limit_tier").and_then(Json::str).unwrap_or("").to_ascii_lowercase();
+        let paid = ["max", "pro", "team", "enterprise"].iter().any(|k| tier.contains(k));
+        (paid as u8, caps(o).len())
+    };
+    let mut best: Option<&Json> = None;
+    for o in pool {
+        if best.is_none_or(|b| rank(o) > rank(b)) {
+            best = Some(o);
+        }
+    }
+    best.and_then(|o| o.get("uuid")).and_then(Json::str).and_then(clean_org)
+}
+
+/// What a key check found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyCheck {
+    /// Accepted: the organization to read usage for.
+    Accepted(String),
+    /// Refused (401/403), or no organization in the answer.
+    Refused,
+    /// No answer, or a server error: not the key's fault, nothing stored.
+    Failed(String),
+}
+
+/// The check script's output -> the verdict.
+pub fn parse_key_check(out: &str) -> KeyCheck {
+    let mut v = KeyCheck::Failed("no output".into());
+    for line in out.lines().map(|l| l.trim_end_matches('\r')) {
+        if line.starts_with("KERR|") {
+            v = KeyCheck::Failed("could not decrypt".into());
+        } else if let Some(m) = line.strip_prefix("KNET|") {
+            v = KeyCheck::Failed(m.chars().take(80).collect());
+        } else if let Some(rest) = line.strip_prefix("KHTTP|") {
+            let (code, _) = http_parts(rest);
+            v = if matches!(code, 401 | 403) { KeyCheck::Refused } else { KeyCheck::Failed(format!("HTTP {code}")) };
+        } else if let Some(body) = line.strip_prefix("KBODY|") {
+            v = match json::parse(body).as_ref().and_then(pick_org) {
+                Some(org) => KeyCheck::Accepted(org),
+                None => KeyCheck::Refused,
+            };
+        }
+    }
+    v
+}
+
+static KEY_BUSY: AtomicBool = AtomicBool::new(false);
+static KEY_DONE: Mutex<Option<KeyCheck>> = Mutex::new(None);
+
+/// Check `key` with one request (claude.ai's organization list) on a short-lived thread:
+/// it is encrypted to `session.new.bin` first and the check script decrypts it itself.
+/// `WM_USAGE_KEY` follows; then [`finish_key_check`]. The key's bytes are wiped here.
+/// False when a check is already running or the key couldn't be encrypted.
+pub fn check_key(hwnd: isize, key: String) -> bool {
+    let mut bytes = key.into_bytes();
+    let sealed = protect(&bytes);
+    bytes.iter_mut().for_each(|b| *b = 0);
+    let Some(sealed) = sealed else { return false };
+    if KEY_BUSY.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let pending = pending_path();
+    if std::fs::write(&pending, sealed).is_err() {
+        KEY_BUSY.store(false, Ordering::SeqCst);
+        return false;
+    }
+    std::thread::spawn(move || {
+        let s = format!("{}K 'https://claude.ai/api/organizations' '' {}\n", script_head(), ps_quote(&pending.to_string_lossy()));
+        let out = crate::sys::powershell(&s).unwrap_or_default();
+        *KEY_DONE.lock().unwrap() = Some(parse_key_check(&out));
+        KEY_BUSY.store(false, Ordering::SeqCst);
+        post(hwnd, WM_USAGE_KEY);
+    });
+    true
+}
+
+/// Take the check's verdict in: an accepted key's file becomes `session.bin`, any other
+/// is deleted. Returns the verdict (None if there was none waiting).
+pub fn finish_key_check() -> Option<KeyCheck> {
+    let v = KEY_DONE.lock().unwrap().take()?;
+    let pending = pending_path();
+    match &v {
+        KeyCheck::Accepted(_) => {
+            if std::fs::rename(&pending, key_path()).is_err() {
+                let _ = std::fs::remove_file(&pending);
+                return Some(KeyCheck::Failed("could not store the key".into()));
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&pending);
+        }
+    }
+    Some(v)
+}
+
+/// DPAPI (current Windows user) with Nock's entropy.
+pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+    dpapi(data, true)
+}
+
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    dpapi(data, false)
+}
+
+fn dpapi(data: &[u8], seal: bool) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let ent = CRYPT_INTEGER_BLOB { cbData: ENTROPY.len() as u32, pbData: ENTROPY.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        let r = if seal {
+            CryptProtectData(&input, windows::core::PCWSTR::null(), Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, None, Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        r.ok()?;
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
+        Some(v)
+    }
 }
 
 /// The parts of the response the UI shows. An answer of the right shape with no limits in it
@@ -319,7 +675,7 @@ pub fn parse_body(j: &Json, now: i64) -> Option<UsageSnapshot> {
         })
         .collect();
     let plan = ["plan", "plan_name", "subscription_type"].iter().find_map(|k| j.get(k).and_then(Json::str)).map(str::to_string);
-    Some(UsageSnapshot { limits, products, plan, fetched_at: now })
+    Some(UsageSnapshot { limits, products, plan, fetched_at: now, source: Source::ClaudeCode })
 }
 
 fn parse_limit(l: &Json) -> Option<Limit> {
@@ -519,7 +875,7 @@ pub fn summary(s: &UsageSnapshot, now: i64, offset: impl Fn(i64) -> i64) -> Stri
         })
         .collect();
     let products: Vec<String> = s.products.iter().map(|p| format!("{} {:.0}%", p.name, p.percent)).collect();
-    format!("plan={} | {} | products: {}", s.plan.as_deref().unwrap_or("?"), limits.join(" | "), products.join(", "))
+    format!("source={} plan={} | {} | products: {}", if s.source == Source::SessionKey { "key" } else { "claude-code" }, s.plan.as_deref().unwrap_or("?"), limits.join(" | "), products.join(", "))
 }
 
 /// Debug log, only when `NOCK_USAGE_TRACE` names a file. Never given a secret.
@@ -621,6 +977,9 @@ pub struct BarView {
     /// Shorter text-only forms, longest first, tried in turn when the full item doesn't fit
     /// ("! 5h 93% · 20m", "! 5h 93%", "! 93%"). Prefix and suffix included.
     pub shorter: Vec<String>,
+    /// With per-model limits on: the same item with 5-hour and weekly only, tried before any
+    /// shorter form when this one doesn't fit (narrow screens drop the per-model limits first).
+    pub fewer: Option<Box<BarView>>,
 }
 
 impl BarView {
@@ -632,19 +991,44 @@ impl BarView {
     /// The `i`th shorter form as a text-only view of its own.
     fn short_form(&self, i: usize) -> Option<BarView> {
         let text = self.shorter.get(i)?.clone();
-        Some(BarView { prefix: String::new(), text, suffix: String::new(), shape: Shape::Text, shorter: Vec::new(), ..self.clone() })
+        Some(BarView { prefix: String::new(), text, suffix: String::new(), shape: Shape::Text, shorter: Vec::new(), fewer: None, ..self.clone() })
     }
 }
 
-/// The first form of `v` (itself, then each shorter form) whose `width` fits `room`;
-/// None when even the shortest doesn't, and the item is left out.
+/// The first form of `v` that fits `room`: itself, then (per-model limits on) the 5-hour and
+/// weekly item and its forms, else each shorter form. None when even the shortest doesn't,
+/// and the item is left out.
 pub fn fit(v: &BarView, room: f32, width: impl Fn(&BarView) -> f32) -> Option<BarView> {
-    std::iter::once(v.clone()).chain((0..v.shorter.len()).filter_map(|i| v.short_form(i))).find(|f| width(f) <= room)
+    if width(v) <= room {
+        return Some(v.clone());
+    }
+    if let Some(f) = &v.fewer {
+        return fit(f, room, width);
+    }
+    (0..v.shorter.len()).filter_map(|i| v.short_form(i)).find(|f| width(f) <= room)
 }
 
 /// The bar item for `style` (0 off, 1 to 4 = a to d), or None when nothing is shown:
 /// style off, style d while every limit is under `warn`, or no data and nothing failed yet.
-pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<BarView> {
+/// `models`: the text and bar styles show every limit in server order ("5h 11% · Wk 53% ·
+/// Fable 11%"), with the 5-hour and weekly item as the narrower fallback.
+pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64, models: bool) -> Option<BarView> {
+    let base = bar_view_of(u, style, warn, crit, now, false)?;
+    if !models || !matches!(style, 1 | 2) {
+        return Some(base);
+    }
+    match bar_view_of(u, style, warn, crit, now, true) {
+        Some(all) if all != base => Some(BarView { fewer: Some(Box::new(base)), ..all }),
+        _ => Some(base),
+    }
+}
+
+/// The 5-hour and weekly limits, or with `all` every limit in server order.
+pub fn shown_limits(s: &UsageSnapshot, all: bool) -> Vec<&Limit> {
+    if all { s.limits.iter().collect() } else { main_pair(s) }
+}
+
+fn bar_view_of(u: &Usage, style: u8, warn: u8, crit: u8, now: i64, all: bool) -> Option<BarView> {
     if style == 0 || style > 4 {
         return None;
     }
@@ -657,7 +1041,7 @@ pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<Ba
     };
     let Some(s) = u.snap.as_ref().filter(|s| !s.limits.is_empty()) else {
         // nothing to show yet; after a failure say so (except in "only when close")
-        return (u.error.is_some() && style != 4).then(|| BarView { level: Level::Normal, stale: true, prefix: String::new(), text: "Usage".into(), suffix: " ?".into(), shape: Shape::Text, shorter: Vec::new() });
+        return (u.error.is_some() && style != 4).then(|| BarView { level: Level::Normal, stale: true, prefix: String::new(), text: "Usage".into(), suffix: " ?".into(), shape: Shape::Text, shorter: Vec::new(), fewer: None });
     };
     let gone = |l: &Limit| ended(l, stale, now);
     let pct_only = |l: &Limit| if gone(l) { DASH.to_string() } else { format!("{:.0}%", l.percent.max(0.0)) };
@@ -666,9 +1050,9 @@ pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<Ba
     let live = UsageSnapshot { limits: s.limits.iter().filter(|l| !gone(l)).cloned().collect(), ..Default::default() };
     let Some(top) = top_limit(&live).and_then(|t| s.limits.iter().find(|l| *l == t)) else {
         // every window ended: dashes only, and nothing at all in "only when close"
-        let text = main_pair(s).iter().map(|l| pct(l)).collect::<Vec<_>>().join(" \u{00B7} ");
+        let text = shown_limits(s, all).iter().map(|l| pct(l)).collect::<Vec<_>>().join(" \u{00B7} ");
         let first = main_pair(s).first().map(|l| pct(l)).unwrap_or_default();
-        return (style != 4).then(|| BarView { level: Level::Normal, stale, prefix: String::new(), text, suffix: suffix.clone(), shape: Shape::Text, shorter: vec![format!("{first}{suffix}")] });
+        return (style != 4).then(|| BarView { level: Level::Normal, stale, prefix: String::new(), text, suffix: suffix.clone(), shape: Shape::Text, shorter: vec![format!("{first}{suffix}")], fewer: None });
     };
     let lv = level(top.percent, warn, crit);
     // the time part, long and short: "resets in 20m" / "20m"; "not started" has no short form
@@ -704,13 +1088,13 @@ pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<Ba
         v.push(pct_only(top));
         forms(v)
     };
-    let view = |text: String, shape: Shape, shorter: Vec<String>| Some(BarView { level: lv, stale, prefix: prefix.into(), text, suffix: suffix.clone(), shape, shorter });
+    let view = |text: String, shape: Shape, shorter: Vec<String>| Some(BarView { level: lv, stale, prefix: prefix.into(), text, suffix: suffix.clone(), shape, shorter, fewer: None });
 
     // critical: one loud chip in every style
     if lv == Level::Crit {
         return view(format!("{} · {when_long}", pct(top)), Shape::Text, warn_forms(true));
     }
-    let pair = main_pair(s);
+    let pair = shown_limits(s, all);
     let pair_text = || {
         let mut parts: Vec<String> = pair.iter().map(|l| pct(l)).collect();
         if lv == Level::Close && !pair.iter().any(|l| std::ptr::eq(*l, top)) {
@@ -735,7 +1119,7 @@ pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64) -> Option<Ba
             view(String::new(), Shape::Bars(bars), shorter)
         }
         3 => view(pct(top), Shape::Ring((top.percent / 100.0).clamp(0.0, 1.0)), forms(vec![pct(top), pct_only(top)])),
-        _ => (lv == Level::Close).then(|| BarView { level: lv, stale, prefix: prefix.into(), text: format!("{} · {when_long}", pct(top)), suffix: suffix.clone(), shape: Shape::Text, shorter: warn_forms(true) }),
+        _ => (lv == Level::Close).then(|| BarView { level: lv, stale, prefix: prefix.into(), text: format!("{} · {when_long}", pct(top)), suffix: suffix.clone(), shape: Shape::Text, shorter: warn_forms(true), fewer: None }),
     }
 }
 
@@ -749,8 +1133,29 @@ pub fn updated_text(fetched_at: i64, now: i64) -> String {
     }
 }
 
+/// The tooltip's lines for a stale state, one per source that failed: the Claude Code
+/// sign-in's (left out when there is none on this PC and a key was tried), then the key's.
+pub fn stale_lines(r: StaleReason, key: Option<StaleReason>) -> Vec<String> {
+    let Some(k) = key else { return vec![stale_text(r)] };
+    let mut v = Vec::new();
+    if r != StaleReason::Missing {
+        v.push(stale_text(r));
+    }
+    v.push(
+        match k {
+            StaleReason::Expired | StaleReason::Rejected => "Session key expired: paste a new one",
+            StaleReason::Missing => "Session key unreadable: paste it again",
+            StaleReason::Network => "Session key: no connection to claude.ai",
+            StaleReason::RateLimited | StaleReason::Server => "Session key: server busy, retrying",
+            StaleReason::Old => "Session key not tried",
+        }
+        .into(),
+    );
+    v
+}
+
 /// The tooltip's explanation of a stale reason.
-pub fn stale_text(r: StaleReason) -> &'static str {
+pub fn stale_text(r: StaleReason) -> String {
     match r {
         StaleReason::Expired => "Sign-in expired: run Claude Code to renew",
         StaleReason::Missing => "No Claude Code sign-in on this PC",
@@ -760,6 +1165,35 @@ pub fn stale_text(r: StaleReason) -> &'static str {
         StaleReason::Rejected => "Claude refused the request",
         StaleReason::Old => "Not updated for over 10 minutes",
     }
+    .into()
+}
+
+/// Both sources failed (the key is only tried after the Claude Code sign-in gave nothing).
+pub fn key_hint(cc: StaleReason, key: StaleReason) -> String {
+    let refused = matches!(key, StaleReason::Expired | StaleReason::Rejected);
+    let cc_part = match cc {
+        StaleReason::Missing => None,
+        StaleReason::Expired => Some("Claude Code sign-in expired"),
+        _ => Some("Claude Code sign-in failed"),
+    };
+    let key_part = match key {
+        StaleReason::Expired | StaleReason::Rejected => "session key expired",
+        StaleReason::Missing => "session key unreadable",
+        StaleReason::Network => "session key: no connection",
+        StaleReason::RateLimited | StaleReason::Server => "session key: server busy",
+        StaleReason::Old => "session key not tried",
+    };
+    match (cc_part, refused) {
+        (None, true) => "Session key expired: paste a new one (tray \u{203A} Claude usage)".into(),
+        (Some(_), true) => "Sign-in and session key expired: run Claude Code or paste a new key".into(),
+        (None, false) => upper_first(key_part),
+        (Some(c), false) => format!("{c}, {key_part}"),
+    }
+}
+
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 // ------------------------------------------------------------ stale data
@@ -804,10 +1238,11 @@ pub fn age_long(fetched_at: i64, now: i64) -> String {
 
 /// The stale bar on the Usage tab: "? Data from 15 h ago · Run Claude Code once to refresh the
 /// sign-in", or "? No data yet · ..." before the first answer.
-pub fn stale_banner(r: StaleReason, fetched_at: Option<i64>, now: i64) -> String {
-    let hint = match r {
+pub fn stale_banner(r: StaleReason, key: Option<StaleReason>, fetched_at: Option<i64>, now: i64) -> String {
+    let hint = match (r, key) {
+        (_, Some(k)) => key_hint(r, k),
         // the age is already in the bar
-        StaleReason::Old => "Waiting for the next update".to_string(),
+        (StaleReason::Old, None) => "Waiting for the next update".to_string(),
         _ => stale_hint(r, fetched_at, now),
     };
     match fetched_at {
@@ -921,8 +1356,9 @@ pub fn tab_title(s: Option<&UsageSnapshot>) -> String {
 
 /// Debug builds only: a made-up state for screenshots and checks, by name:
 /// `normal`, `close`, `crit`, `stale`, `notstarted`, `scoped` (a model limit is the highest),
-/// `nodata` (a failure before any data). Set `NOCK_USAGE_FIXTURE=<name>` to start Nock with it
-/// (no fetching then).
+/// `nodata` (a failure before any data), `keysource` (fresh, read with the session key),
+/// `bothfail` (sign-in and session key both expired). Set `NOCK_USAGE_FIXTURE=<name>` to start
+/// Nock with it (no fetching then).
 #[cfg(debug_assertions)]
 pub fn fixture(name: &str, now: i64) -> Option<Usage> {
     let lim = |kind: &str, group: &str, name: &str, percent: f32, left: Option<i64>| Limit {
@@ -935,6 +1371,8 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
     };
     let (h5, h5_left, model) = match name {
         "normal" | "stale" => (29.0, Some(2 * 3600 + 10 * 60), 4.0),
+        // the numbers of the U7 brief: "5h 11% · Wk 53% · Fable 11%"
+        "keysource" | "bothfail" => (11.0, Some(3 * 3600 + 5 * 60), 11.0),
         // fetched 15 h ago, the sign-in expired since; the 5-hour window reset meanwhile
         "stale15h" => (34.0, Some(2 * 3600 + 10 * 60 - 15 * 3600), 4.0),
         "close" => (74.0, Some(40 * 60), 4.0),
@@ -946,7 +1384,7 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
         }
         // a good answer with no limits in it
         "empty" => {
-            let snap = UsageSnapshot { limits: Vec::new(), products: Vec::new(), plan: Some("Max 5x".into()), fetched_at: now - 60 };
+            let snap = UsageSnapshot { limits: Vec::new(), products: Vec::new(), plan: Some("Max 5x".into()), fetched_at: now - 60, source: Source::ClaudeCode };
             return Some(Usage { snap: Some(snap), ..Default::default() });
         }
         // every product at 0%: the split section is hidden
@@ -957,7 +1395,7 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
     let snap = UsageSnapshot {
         limits: vec![
             lim("session", "session", "5-hour", h5, h5_left),
-            lim("weekly_all", "weekly", "Weekly", if name == "stale15h" { 50.0 } else { 41.0 }, Some(week)),
+            lim("weekly_all", "weekly", "Weekly", match name { "stale15h" => 50.0, "keysource" | "bothfail" => 53.0, _ => 41.0 }, Some(week)),
             lim("weekly_scoped", "weekly", "Fable", model, Some(week)),
         ],
         products: vec![
@@ -967,7 +1405,8 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
             Product { name: "Other".into(), percent: 0.0, percent_of_limit: 0.0 },
         ],
         plan: Some("Max 5x".into()),
-        fetched_at: now - if name == "stale15h" { 15 * 3600 } else { 3 * 60 },
+        fetched_at: now - match name { "stale15h" => 15 * 3600, "bothfail" => 40 * 60, _ => 3 * 60 },
+        source: if matches!(name, "keysource" | "bothfail") { Source::SessionKey } else { Source::ClaudeCode },
     };
     let mut snap = snap;
     if name == "zerosplit" {
@@ -975,8 +1414,9 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
             p.percent = 0.0;
         }
     }
-    let error = matches!(name, "stale" | "stale15h").then_some(StaleReason::Expired);
-    Some(Usage { snap: Some(snap), error, ..Default::default() })
+    let error = matches!(name, "stale" | "stale15h" | "bothfail").then_some(StaleReason::Expired);
+    let key_error = (name == "bothfail").then_some(StaleReason::Expired);
+    Some(Usage { snap: Some(snap), error, key_error, ..Default::default() })
 }
 
 // ------------------------------------------------------------------ tests
@@ -1067,7 +1507,7 @@ mod tests {
         let mut u = Usage::default();
         u.apply(Fetched { plan: None, result: Ok(snap()) }, AT);
         for r in [StaleReason::Expired, StaleReason::Missing, StaleReason::Network] {
-            u.apply(Fetched { plan: None, result: Err(Failure { reason: r, status: None, retry_after: None, detail: String::new() }) }, AT + 60);
+            u.apply(Fetched { plan: None, result: Err(Failure { reason: r, status: None, retry_after: None, detail: String::new(), key: None }) }, AT + 60);
             assert_eq!(u.snap.as_ref().unwrap().limits[1].percent, 42.0);
             assert_eq!(u.stale(AT + 60), Some(r));
             assert!(u.may_fetch(AT + 60), "{r:?} must not back off");
@@ -1087,7 +1527,7 @@ mod tests {
 
     #[test]
     fn backs_off_on_429_and_5xx() {
-        let fail = |reason, retry_after| Fetched { plan: None, result: Err(Failure { reason, status: None, retry_after, detail: String::new() }) };
+        let fail = |reason, retry_after| Fetched { plan: None, result: Err(Failure { key: None, reason, status: None, retry_after, detail: String::new() }) };
         let mut u = Usage::default();
         // Retry-After wins
         u.apply(fail(StaleReason::RateLimited, Some(300)), AT);
@@ -1180,7 +1620,7 @@ mod tests {
 
     #[test]
     fn the_script_holds_no_secret_and_reads_the_file_itself() {
-        let s = script();
+        let s = script(None);
         assert!(s.contains(".credentials.json"));
         assert!(s.contains("'User-Agent'='Nock/"));
         assert!(!s.contains("claude-cli") && !s.contains("x-app"), "never pose as Claude Code");
@@ -1195,7 +1635,9 @@ mod tests {
     #[test]
     #[ignore]
     fn live_usage() {
-        assert!(fetch(0), "a fetch was already running");
+        // the session key too when one is stored for real (`NOCK_USAGE_ORG` names its organization)
+        let key = std::env::var("NOCK_USAGE_ORG").ok().and_then(|o| key_setup(&o));
+        assert!(fetch(0, key), "a fetch was already running");
         let f = (0..300).find_map(|_| take().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(100)); None })).expect("no result in 30 s");
         let now = now_utc();
         let mut u = Usage::default();
@@ -1230,7 +1672,7 @@ mod tests {
     }
 
     fn usage(limits: Vec<Limit>) -> Usage {
-        Usage { snap: Some(UsageSnapshot { limits, products: vec![], plan: None, fetched_at: AT }), ..Default::default() }
+        Usage { snap: Some(UsageSnapshot { limits, products: vec![], plan: None, fetched_at: AT, source: Source::ClaudeCode }), ..Default::default() }
     }
 
     fn std3(h5: f32, wk: f32, model: f32) -> Usage {
@@ -1258,10 +1700,10 @@ mod tests {
         assert_eq!(top_limit(s).unwrap().name, "Fable");
         // a model limit over warn makes every style "close", even though 5h and Wk are low
         for style in 1..=4 {
-            assert_eq!(bar_view(&u, style, 70, 90, AT).unwrap().level, Level::Close, "style {style}");
+            assert_eq!(bar_view(&u, style, 70, 90, AT, false).unwrap().level, Level::Close, "style {style}");
         }
         // text style names the culprit when it isn't one of the two shown
-        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "▲ 5h 10% · Wk 20% · Fable 75%");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, false).unwrap().label(), "▲ 5h 10% · Wk 20% · Fable 75%");
         // a tie goes to the first in server order
         let t = std3(50.0, 50.0, 10.0);
         assert_eq!(top_limit(t.snap.as_ref().unwrap()).unwrap().kind, "session");
@@ -1270,38 +1712,38 @@ mod tests {
     #[test]
     fn each_style_normal() {
         let u = std3(29.0, 41.0, 4.0);
-        assert_eq!(bar_view(&u, 0, 70, 90, AT), None);
-        let a = bar_view(&u, 1, 70, 90, AT).unwrap();
+        assert_eq!(bar_view(&u, 0, 70, 90, AT, false), None);
+        let a = bar_view(&u, 1, 70, 90, AT, false).unwrap();
         assert_eq!((a.label(), a.level, a.stale), ("5h 29% · Wk 41%".into(), Level::Normal, false));
-        let b = bar_view(&u, 2, 70, 90, AT).unwrap();
+        let b = bar_view(&u, 2, 70, 90, AT, false).unwrap();
         assert_eq!(b.label(), "");
         assert_eq!(b.shape, Shape::Bars(vec![("5h".into(), 0.29, false), ("Wk".into(), 0.41, false)]));
-        let c = bar_view(&u, 3, 70, 90, AT).unwrap();
+        let c = bar_view(&u, 3, 70, 90, AT, false).unwrap();
         assert_eq!((c.label(), c.shape), ("Wk 41%".into(), Shape::Ring(0.41)));
-        assert_eq!(bar_view(&u, 4, 70, 90, AT), None, "style d hides below warn");
+        assert_eq!(bar_view(&u, 4, 70, 90, AT, false), None, "style d hides below warn");
     }
 
     #[test]
     fn each_style_close() {
         let u = std3(74.0, 41.0, 4.0);
-        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "▲ 5h 74% · Wk 41%");
-        let b = bar_view(&u, 2, 70, 90, AT).unwrap();
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, false).unwrap().label(), "▲ 5h 74% · Wk 41%");
+        let b = bar_view(&u, 2, 70, 90, AT, false).unwrap();
         assert_eq!(b.prefix, "▲ ");
         assert_eq!(b.shape, Shape::Bars(vec![("5h".into(), 0.74, true), ("Wk".into(), 0.41, false)]));
-        let c = bar_view(&u, 3, 70, 90, AT).unwrap();
+        let c = bar_view(&u, 3, 70, 90, AT, false).unwrap();
         assert_eq!((c.label(), c.shape), ("▲ 5h 74%".into(), Shape::Ring(0.74)));
-        assert_eq!(bar_view(&u, 4, 70, 90, AT).unwrap().label(), "▲ 5h 74% · resets in 20m");
+        assert_eq!(bar_view(&u, 4, 70, 90, AT, false).unwrap().label(), "▲ 5h 74% · resets in 20m");
     }
 
     #[test]
     fn every_style_is_the_same_chip_when_critical() {
         let u = std3(93.0, 41.0, 4.0);
         for style in 1..=4 {
-            let v = bar_view(&u, style, 70, 90, AT).unwrap();
+            let v = bar_view(&u, style, 70, 90, AT, false).unwrap();
             assert_eq!((v.level, v.label(), v.shape), (Level::Crit, "! 5h 93% · resets in 20m".into(), Shape::Text), "style {style}");
         }
         let w = std3(10.0, 95.0, 4.0);
-        assert_eq!(bar_view(&w, 1, 70, 90, AT).unwrap().label(), "! Wk 95% · resets in 3d 0h");
+        assert_eq!(bar_view(&w, 1, 70, 90, AT, false).unwrap().label(), "! Wk 95% · resets in 3d 0h");
     }
 
     #[test]
@@ -1309,14 +1751,14 @@ mod tests {
         // right after a 5-hour reset the server sends 0% and resets_at null
         let u = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 41.0, Some(3 * 86400))]);
         assert_eq!(reset_text(&u.snap.as_ref().unwrap().limits[0], AT), "not started");
-        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "5h 0% · Wk 41%");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, false).unwrap().label(), "5h 0% · Wk 41%");
         // a limit with no reset time can still be the highest; it never shows a countdown
         let v = usage(vec![lim("weekly_all", "Weekly", 95.0, None)]);
-        assert_eq!(bar_view(&v, 4, 70, 90, AT).unwrap().label(), "! Wk 95% · not started");
+        assert_eq!(bar_view(&v, 4, 70, 90, AT, false).unwrap().label(), "! Wk 95% · not started");
         assert_eq!(forecast(&v.snap.as_ref().unwrap().limits[0], AT), None);
         // a reset in the past
         let p = usage(vec![lim("session", "5-hour", 91.0, Some(-5))]);
-        assert_eq!(bar_view(&p, 1, 70, 90, AT).unwrap().label(), "! 5h 91% · resetting...");
+        assert_eq!(bar_view(&p, 1, 70, 90, AT, false).unwrap().label(), "! 5h 91% · resetting...");
     }
 
     #[test]
@@ -1324,31 +1766,31 @@ mod tests {
         for (h5, lv) in [(29.0, Level::Normal), (74.0, Level::Close), (93.0, Level::Crit)] {
             let mut u = std3(h5, 41.0, 4.0);
             u.error = Some(StaleReason::Expired);
-            let v = bar_view(&u, 1, 70, 90, AT).unwrap();
+            let v = bar_view(&u, 1, 70, 90, AT, false).unwrap();
             assert!(v.stale, "{lv:?}");
             assert_eq!(v.level, lv, "the level is kept so the symbol stays");
             assert!(v.label().ends_with(" ?"), "{}", v.label());
         }
         // old data (10 min + 1 s) is stale too
         let u = std3(29.0, 41.0, 4.0);
-        assert!(!bar_view(&u, 1, 70, 90, AT + STALE_SECS).unwrap().stale);
-        assert!(bar_view(&u, 1, 70, 90, AT + STALE_SECS + 1).unwrap().stale);
+        assert!(!bar_view(&u, 1, 70, 90, AT + STALE_SECS, false).unwrap().stale);
+        assert!(bar_view(&u, 1, 70, 90, AT + STALE_SECS + 1, false).unwrap().stale);
         // style d stays hidden when stale but nothing is close
         let mut q = std3(29.0, 41.0, 4.0);
         q.error = Some(StaleReason::Network);
-        assert_eq!(bar_view(&q, 4, 70, 90, AT), None);
+        assert_eq!(bar_view(&q, 4, 70, 90, AT, false), None);
     }
 
     #[test]
     fn no_data_yet() {
         let u = Usage::default();
         for style in 1..=4 {
-            assert_eq!(bar_view(&u, style, 70, 90, AT), None, "nothing before the first answer");
+            assert_eq!(bar_view(&u, style, 70, 90, AT, false), None, "nothing before the first answer");
         }
         let f = Usage { error: Some(StaleReason::Missing), ..Default::default() };
-        let v = bar_view(&f, 1, 70, 90, AT).unwrap();
+        let v = bar_view(&f, 1, 70, 90, AT, false).unwrap();
         assert_eq!((v.label(), v.stale), ("Usage ?".into(), true));
-        assert_eq!(bar_view(&f, 4, 70, 90, AT), None);
+        assert_eq!(bar_view(&f, 4, 70, 90, AT, false), None);
     }
 
     #[test]
@@ -1377,7 +1819,7 @@ mod tests {
     fn fixtures_cover_every_state() {
         let lv = |n: &str| {
             let u = fixture(n, AT).unwrap();
-            bar_view(&u, 1, 70, 90, AT).map(|v| (v.level, v.stale))
+            bar_view(&u, 1, 70, 90, AT, false).map(|v| (v.level, v.stale))
         };
         assert_eq!(lv("normal"), Some((Level::Normal, false)));
         assert_eq!(lv("close"), Some((Level::Close, false)));
@@ -1401,39 +1843,39 @@ mod tests {
 
     #[test]
     fn critical_shortens_step_by_step() {
-        let v = bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT).unwrap();
+        let v = bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT, false).unwrap();
         assert_eq!(steps(&v), ["! 5h 93% · resets in 20m", "! 5h 93% · 20m", "! 5h 93%", "! 93%"]);
         // the same in every style
         for style in 2..=4 {
-            assert_eq!(steps(&bar_view(&std3(93.0, 41.0, 4.0), style, 70, 90, AT).unwrap()), steps(&v), "style {style}");
+            assert_eq!(steps(&bar_view(&std3(93.0, 41.0, 4.0), style, 70, 90, AT, false).unwrap()), steps(&v), "style {style}");
         }
         // no reset time: no time step
         let n = usage(vec![lim("weekly_all", "Weekly", 95.0, None)]);
-        assert_eq!(steps(&bar_view(&n, 1, 70, 90, AT).unwrap()), ["! Wk 95% · not started", "! Wk 95%", "! 95%"]);
+        assert_eq!(steps(&bar_view(&n, 1, 70, 90, AT, false).unwrap()), ["! Wk 95% · not started", "! Wk 95%", "! 95%"]);
     }
 
     #[test]
     fn close_and_normal_shorten_step_by_step() {
-        assert_eq!(steps(&bar_view(&std3(74.0, 41.0, 4.0), 1, 70, 90, AT).unwrap()), ["▲ 5h 74% · Wk 41%", "▲ 5h 74%", "▲ 74%"]);
-        assert_eq!(steps(&bar_view(&std3(29.0, 41.0, 4.0), 1, 70, 90, AT).unwrap()), ["5h 29% · Wk 41%", "5h 29%", "29%"]);
+        assert_eq!(steps(&bar_view(&std3(74.0, 41.0, 4.0), 1, 70, 90, AT, false).unwrap()), ["▲ 5h 74% · Wk 41%", "▲ 5h 74%", "▲ 74%"]);
+        assert_eq!(steps(&bar_view(&std3(29.0, 41.0, 4.0), 1, 70, 90, AT, false).unwrap()), ["5h 29% · Wk 41%", "5h 29%", "29%"]);
         // style d (close): with its countdown first
-        assert_eq!(steps(&bar_view(&std3(74.0, 41.0, 4.0), 4, 70, 90, AT).unwrap()), ["▲ 5h 74% · resets in 20m", "▲ 5h 74% · 20m", "▲ 5h 74%", "▲ 74%"]);
+        assert_eq!(steps(&bar_view(&std3(74.0, 41.0, 4.0), 4, 70, 90, AT, false).unwrap()), ["▲ 5h 74% · resets in 20m", "▲ 5h 74% · 20m", "▲ 5h 74%", "▲ 74%"]);
         // bars and ring fall back to text
-        let b = bar_view(&std3(29.0, 41.0, 4.0), 2, 70, 90, AT).unwrap();
+        let b = bar_view(&std3(29.0, 41.0, 4.0), 2, 70, 90, AT, false).unwrap();
         assert_eq!(b.shorter, ["5h 29% · Wk 41%", "5h 29%", "29%"]);
-        let c = bar_view(&std3(29.0, 41.0, 4.0), 3, 70, 90, AT).unwrap();
+        let c = bar_view(&std3(29.0, 41.0, 4.0), 3, 70, 90, AT, false).unwrap();
         assert_eq!(c.shorter, ["Wk 41%", "41%"]);
         // stale keeps its " ?" on every step
         let mut s = std3(93.0, 41.0, 4.0);
         s.error = Some(StaleReason::Network);
-        assert_eq!(steps(&bar_view(&s, 1, 70, 90, AT).unwrap()), ["! 5h 93% · resets in 20m ?", "! 5h 93% · 20m ?", "! 5h 93% ?", "! 93% ?"]);
+        assert_eq!(steps(&bar_view(&s, 1, 70, 90, AT, false).unwrap()), ["! 5h 93% · resets in 20m ?", "! 5h 93% · 20m ?", "! 5h 93% ?", "! 93% ?"]);
     }
 
     #[test]
     fn fit_picks_the_longest_form_that_fits() {
         // a fake width: 7 px a character plus 16 px of padding
         let w = |v: &BarView| v.label().chars().count() as f32 * 7.0 + 16.0;
-        let v = bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT).unwrap();
+        let v = bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT, false).unwrap();
         let pick = |room: f32| fit(&v, room, w).map(|f| f.label());
         assert_eq!(pick(1000.0).as_deref(), Some("! 5h 93% · resets in 20m"));
         assert_eq!(pick(w(&v) - 1.0).as_deref(), Some("! 5h 93% · 20m"));
@@ -1598,7 +2040,7 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         assert_eq!(u.snap.as_ref().map(|s| s.limits.len()), Some(0));
         assert_eq!(u.stale(AT), None, "a good answer, just empty");
         for style in 1..=4 {
-            assert_eq!(bar_view(&u, style, 70, 90, AT), None, "style {style}: chip hidden");
+            assert_eq!(bar_view(&u, style, 70, 90, AT, false), None, "style {style}: chip hidden");
         }
         assert!(meters(u.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0).is_empty());
     }
@@ -1608,8 +2050,8 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         let u = usage(vec![lim("session", "5-hour", 130.0, Some(600)), lim("weekly_all", "Weekly", 40.0, Some(86_400))]);
         let m = meters(u.snap.as_ref().unwrap(), 70, 90, AT, false, |_| 0);
         assert_eq!((m[0].pct.as_str(), m[0].frac, m[0].level), ("! 130%", 1.0, Level::Crit));
-        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "! 5h 130% · resets in 10m");
-        assert_eq!(bar_view(&u, 3, 70, 90, AT).unwrap().shorter.last().map(String::as_str), Some("! 130%"));
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, false).unwrap().label(), "! 5h 130% · resets in 10m");
+        assert_eq!(bar_view(&u, 3, 70, 90, AT, false).unwrap().shorter.last().map(String::as_str), Some("! 130%"));
     }
 
     #[test]
@@ -1632,19 +2074,19 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         // the PM's example: 5-hour window not started, weekly at 50%, data 15 h old
         let mut u = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
         u.error = Some(StaleReason::Expired);
-        assert_eq!(bar_view(&u, 1, 70, 90, AT + 15 * 3600).unwrap().label(), "5h 0% · Wk 50% ? 15h");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + 15 * 3600, false).unwrap().label(), "5h 0% · Wk 50% ? 15h");
         // an hour or less: as before
-        assert_eq!(bar_view(&u, 1, 70, 90, AT + 59 * 60).unwrap().label(), "5h 0% · Wk 50% ?");
-        assert_eq!(bar_view(&u, 1, 70, 90, AT + CHIP_AGE_SECS).unwrap().label(), "5h 0% · Wk 50% ?");
-        assert_eq!(bar_view(&u, 1, 70, 90, AT + CHIP_AGE_SECS + 1).unwrap().label(), "5h 0% · Wk 50% ? 1h");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + 59 * 60, false).unwrap().label(), "5h 0% · Wk 50% ?");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + CHIP_AGE_SECS, false).unwrap().label(), "5h 0% · Wk 50% ?");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT + CHIP_AGE_SECS + 1, false).unwrap().label(), "5h 0% · Wk 50% ? 1h");
         // every shortened form keeps the age
-        let v = bar_view(&u, 1, 70, 90, AT + 15 * 3600).unwrap();
+        let v = bar_view(&u, 1, 70, 90, AT + 15 * 3600, false).unwrap();
         assert!(v.shorter.iter().all(|s| s.ends_with(" ? 15h")), "{:?}", v.shorter);
         // the ring style too, and old data (no failure) the same
         let fresh = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
-        assert_eq!(bar_view(&fresh, 3, 70, 90, AT + 2 * 3600).unwrap().label(), "Wk 50% ? 2h");
+        assert_eq!(bar_view(&fresh, 3, 70, 90, AT + 2 * 3600, false).unwrap().label(), "Wk 50% ? 2h");
         // not stale: no age, whatever the age
-        assert_eq!(bar_view(&fresh, 1, 70, 90, AT + 5 * 60).unwrap().label(), "5h 0% · Wk 50%");
+        assert_eq!(bar_view(&fresh, 1, 70, 90, AT + 5 * 60, false).unwrap().label(), "5h 0% · Wk 50%");
         // the age itself
         assert_eq!(age_short(AT - 40 * 60, AT), "40m");
         assert_eq!(age_short(AT - 15 * 3600 - 59 * 60, AT), "15h");
@@ -1663,18 +2105,18 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         let mut u = usage(vec![lim("session", "5-hour", 95.0, Some(2 * 3600)), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
         u.error = Some(StaleReason::Expired);
         let now = AT + 15 * 3600;
-        let v = bar_view(&u, 1, 70, 90, now).unwrap();
+        let v = bar_view(&u, 1, 70, 90, now, false).unwrap();
         assert_eq!(v.label(), "5h – · Wk 50% ? 15h");
         assert_eq!(v.level, Level::Normal, "the old window's 95% no longer counts");
         // mini bars: the ended one is empty and not amber
-        match bar_view(&u, 2, 70, 90, now).unwrap().shape {
+        match bar_view(&u, 2, 70, 90, now, false).unwrap().shape {
             Shape::Bars(b) => assert_eq!(b, vec![("5h".to_string(), 0.0, false), ("Wk".to_string(), 0.5, false)]),
             s => panic!("{s:?}"),
         }
         // ring: the highest window still running
-        assert_eq!(bar_view(&u, 3, 70, 90, now).unwrap().label(), "Wk 50% ? 15h");
+        assert_eq!(bar_view(&u, 3, 70, 90, now, false).unwrap().label(), "Wk 50% ? 15h");
         // only when close: nothing is close any more
-        assert_eq!(bar_view(&u, 4, 70, 90, now), None);
+        assert_eq!(bar_view(&u, 4, 70, 90, now, false), None);
         // the tab
         let m = meters(u.snap.as_ref().unwrap(), 70, 90, now, true, |_| 0);
         assert_eq!((m[0].pct.as_str(), m[0].frac, m[0].tick, m[0].reset.as_str()), ("–", 0.0, None, ENDED_TEXT));
@@ -1693,20 +2135,308 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         // every window ended: dashes, plain
         let mut all = usage(vec![lim("session", "5-hour", 40.0, Some(3600)), lim("weekly_all", "Weekly", 50.0, Some(7200))]);
         all.error = Some(StaleReason::Network);
-        let v = bar_view(&all, 2, 70, 90, AT + 3 * 3600).unwrap();
+        let v = bar_view(&all, 2, 70, 90, AT + 3 * 3600, false).unwrap();
         assert_eq!((v.label(), v.shape, v.level), ("5h – · Wk – ? 3h".to_string(), Shape::Text, Level::Normal));
-        assert_eq!(bar_view(&all, 4, 70, 90, AT + 3 * 3600), None);
+        assert_eq!(bar_view(&all, 4, 70, 90, AT + 3 * 3600, false), None);
     }
 
     #[test]
     fn the_stale_bar_text() {
-        let b = |r| stale_banner(r, Some(AT - 15 * 3600), AT);
+        let b = |r| stale_banner(r, None, Some(AT - 15 * 3600), AT);
         assert_eq!(b(StaleReason::Expired), "? Data from 15 h ago · Run Claude Code once to refresh the sign-in");
         assert_eq!(b(StaleReason::Network), "? Data from 15 h ago · No connection");
         assert_eq!(b(StaleReason::Old), "? Data from 15 h ago · Waiting for the next update");
-        assert_eq!(stale_banner(StaleReason::Missing, None, AT), "? No data yet · Run Claude Code once to refresh the sign-in");
+        assert_eq!(stale_banner(StaleReason::Missing, None, None, AT), "? No data yet · Run Claude Code once to refresh the sign-in");
         // the fixture used for the renders
         let u = fixture("stale15h", AT).unwrap();
-        assert_eq!(bar_view(&u, 1, 70, 90, AT).unwrap().label(), "5h – · Wk 50% ? 15h");
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, false).unwrap().label(), "5h – · Wk 50% ? 15h");
+    }
+
+    // ------------------------------------------------------ U7: session key
+
+    /// A made-up key of the right shape (never a real one).
+    fn fake_key() -> String {
+        format!("sk-ant-sid01-{}", "TESTONLYtestonly0123456789_-".repeat(3))
+    }
+
+    #[test]
+    fn the_clipboard_key_is_read_bare_or_from_a_cookie_string() {
+        let k = fake_key();
+        assert_eq!(parse_session_key(&k).as_deref(), Some(k.as_str()));
+        assert_eq!(parse_session_key(&format!("  {k}\r\n")).as_deref(), Some(k.as_str()), "trimmed");
+        assert_eq!(parse_session_key(&format!("sessionKey={k}")).as_deref(), Some(k.as_str()));
+        assert_eq!(parse_session_key(&format!("sessionKey=\"{k}\"")).as_deref(), Some(k.as_str()), "quoted");
+        assert_eq!(parse_session_key(&format!("a=1; sessionKey={k}; lastActiveOrg=x")).as_deref(), Some(k.as_str()), "a whole cookie header");
+        assert_eq!(parse_session_key(&format!("Cookie: anthropic-device-id=9; sessionKey={k}")).as_deref(), Some(k.as_str()));
+        // not a key: empty or cleared cookie, wrong prefix, too short, odd characters, prose
+        for bad in ["", "sessionKey=", "sessionKey=\"\"", "sk-ant-short", "hello world", "https://claude.ai/settings"] {
+            assert_eq!(parse_session_key(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_session_key(&k.replace("sk-ant-", "sk-xyz-")), None);
+        assert_eq!(parse_session_key(&format!("{k}!")), None);
+        assert_eq!(parse_session_key(&format!("{k} and more")), None);
+    }
+
+    #[test]
+    fn organization_ids_are_uuids() {
+        assert_eq!(clean_org(" 0F1E2D3C-4b5a-6978-8a9b-0c1d2e3f4a5b ").as_deref(), Some("0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"));
+        for bad in ["", "x", "0f1e2d3c4b5a69788a9b0c1d2e3f4a5b", "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5g", "../../etc-4b5a-6978-8a9b-0c1d2e3f4a5b", "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b'"] {
+            assert_eq!(clean_org(bad), None, "{bad:?}");
+        }
+    }
+
+    const ORG_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const ORG_B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    const ORG_C: &str = "cccccccc-0000-4000-8000-000000000003";
+
+    #[test]
+    fn the_organization_with_claude_plan_access_is_picked() {
+        let pick = |s: &str| pick_org(&json::parse(s).unwrap());
+        // the one with chat, even when it is not first
+        let s = format!(r#"[{{"uuid":"{ORG_A}","capabilities":["api"]}},{{"uuid":"{ORG_B}","capabilities":["chat","claude_max"],"rate_limit_tier":"default_claude_max_5x"}}]"#);
+        assert_eq!(pick(&s).as_deref(), Some(ORG_B));
+        // two with chat: the paid one
+        let s = format!(r#"[{{"uuid":"{ORG_A}","capabilities":["chat"],"rate_limit_tier":"free"}},{{"uuid":"{ORG_B}","capabilities":["chat"],"rate_limit_tier":"default_claude_pro"}}]"#);
+        assert_eq!(pick(&s).as_deref(), Some(ORG_B));
+        // equal: the one with more capabilities, then the first
+        let s = format!(r#"[{{"uuid":"{ORG_A}","capabilities":["chat"]}},{{"uuid":"{ORG_B}","capabilities":["chat","x"]}},{{"uuid":"{ORG_C}","capabilities":["chat","x"]}}]"#);
+        assert_eq!(pick(&s).as_deref(), Some(ORG_B));
+        // none with chat: the best of all
+        let s = format!(r#"[{{"uuid":"{ORG_A}","capabilities":[]}},{{"uuid":"{ORG_C}","capabilities":["api"],"rate_limit_tier":"enterprise"}}]"#);
+        assert_eq!(pick(&s).as_deref(), Some(ORG_C));
+        // no usable organization: an error answer, an empty list, a bad id
+        assert_eq!(pick(r#"{"type":"error","error":{"type":"permission_error"}}"#), None);
+        assert_eq!(pick("[]"), None);
+        assert_eq!(pick(r#"[{"uuid":"not-a-uuid","capabilities":["chat"]}]"#), None);
+    }
+
+    #[test]
+    fn the_key_check_says_saved_or_not_accepted() {
+        let list = format!(r#"KBODY|[{{"uuid":"{ORG_A}","capabilities":["chat"]}}]"#);
+        assert_eq!(parse_key_check(&list), KeyCheck::Accepted(ORG_A.into()));
+        assert_eq!(parse_key_check("KHTTP|403|"), KeyCheck::Refused);
+        assert_eq!(parse_key_check("KHTTP|401|"), KeyCheck::Refused);
+        assert_eq!(parse_key_check("KBODY|[]"), KeyCheck::Refused, "a key that reads no organization is no use");
+        assert!(matches!(parse_key_check("KHTTP|503|30"), KeyCheck::Failed(_)), "not the key's fault");
+        assert!(matches!(parse_key_check("KNET|curl exit 6"), KeyCheck::Failed(_)));
+        assert!(matches!(parse_key_check("KERR|unreadable"), KeyCheck::Failed(_)));
+        assert!(matches!(parse_key_check(""), KeyCheck::Failed(_)));
+    }
+
+    #[test]
+    fn the_session_key_is_tried_only_after_the_token_gave_nothing() {
+        const KEY_BODY: &str = r#"KBODY|{"five_hour":{"utilization":11.0,"resets_at":"2026-12-01T20:00:00+00:00"},"seven_day":{"utilization":53.0,"resets_at":"2026-12-04T12:00:00+00:00"}}"#;
+        const CC_BODY: &str = r#"BODY|{"five_hour":{"utilization":29.0,"resets_at":"2026-12-01T20:00:00+00:00"}}"#;
+        // the token works: its data, from Claude Code
+        let f = parse_output(&format!("PLAN|max|default_claude_max_5x\n{CC_BODY}"), AT);
+        let s = f.result.unwrap();
+        assert_eq!((s.source, s.limits[0].percent), (Source::ClaudeCode, 29.0));
+        // token expired, key good: the key's data, said so
+        let f = parse_output(&format!("PLAN|max|default_claude_max_5x\nERR|expired\nSRC|key\n{KEY_BODY}"), AT);
+        assert_eq!(f.plan.as_deref(), Some("Max 5x"));
+        let s = f.result.unwrap();
+        assert_eq!((s.source, s.limits.len(), s.limits[1].percent), (Source::SessionKey, 2, 53.0));
+        // no Claude Code sign-in at all, and token 401: the same
+        for cc in ["ERR|missing", "PLAN|max|x\nHTTP|401|"] {
+            assert_eq!(parse_output(&format!("{cc}\nSRC|key\n{KEY_BODY}"), AT).result.unwrap().source, Source::SessionKey, "{cc}");
+        }
+        // both fail: the token's reason stays, the key's is added
+        let e = parse_output("PLAN|max|x\nERR|expired\nSRC|key\nKHTTP|403|", AT).result.unwrap_err();
+        assert_eq!((e.reason, e.key.as_ref().map(|k| k.reason)), (StaleReason::Expired, Some(StaleReason::Expired)));
+        let e = parse_output("ERR|missing\nSRC|key\nKNET|curl exit 7", AT).result.unwrap_err();
+        assert_eq!((e.reason, e.key.map(|k| k.reason)), (StaleReason::Missing, Some(StaleReason::Network)));
+        let e = parse_output("ERR|missing\nSRC|key\nKHTTP|429|120", AT).result.unwrap_err();
+        assert_eq!(e.key.map(|k| (k.reason, k.retry_after)), Some((StaleReason::RateLimited, Some(120))));
+        // no key stored: nothing about one
+        assert_eq!(parse_output("ERR|expired", AT).result.unwrap_err().key, None);
+    }
+
+    #[test]
+    fn the_script_asks_claude_ai_only_with_a_stored_key_and_never_on_a_command_line() {
+        let plain = script(None);
+        assert!(!plain.contains("claude.ai") && !plain.contains("SRC|key"), "no key: only the Claude Code request");
+        let k = KeySetup { org: ORG_A.into(), file: std::path::PathBuf::from(r"C:\Users\o'neil\AppData\Roaming\Nock\session.bin") };
+        let s = script(Some(&k));
+        assert!(s.contains(&format!("'https://claude.ai/api/organizations/{ORG_A}/usage'")));
+        assert!(s.contains(r"'C:\Users\o''neil\AppData\Roaming\Nock\session.bin'"), "the path, quoted for PowerShell");
+        // the key only after the token gave nothing
+        assert!(s.contains(r"if(($cc -match '^ERR\|') -or ($cc -match '^HTTP\|401\|'))"));
+        // the cookie goes to curl on stdin, decrypted inside the script, then dropped
+        assert!(s.contains("--config -") && s.contains("$c | & (Join-Path $env:SystemRoot 'System32\\curl.exe')"));
+        assert!(s.contains("ProtectedData]::Unprotect") && s.contains("'CurrentUser'"));
+        assert!(s.contains("$OutputEncoding=New-Object Text.UTF8Encoding $false"), "no BOM before curl's config line");
+        assert!(s.contains("[Console]::InputEncoding=New-Object Text.UTF8Encoding $false"));
+        assert!(s.contains("$k=$null") && s.contains("$c=$null"));
+        assert!(!s.contains("-b ") && !s.contains("--cookie") && !s.contains("-H 'Cookie") && !s.contains("-H \"Cookie"), "no cookie argument");
+        assert!(!s.contains("sk-ant-"), "no key in the script text");
+        assert!(s.contains("'User-Agent: Nock/"), "honest user agent on claude.ai too");
+        assert!(!s.contains("Mozilla"), "never pose as a browser");
+    }
+
+    #[test]
+    fn an_expired_key_says_so_and_both_failures_name_both() {
+        let mut u = fixture("keysource", AT).unwrap();
+        assert_eq!(u.stale(AT), None);
+        assert_eq!(u.snap.as_ref().unwrap().source.text(), "Source: browser session key");
+        // the next fetch: no Claude Code sign-in, key refused
+        let both = parse_output("ERR|missing\nSRC|key\nKHTTP|403|", AT + 120);
+        u.apply(both, AT + 120);
+        assert_eq!((u.error, u.key_error), (Some(StaleReason::Missing), Some(StaleReason::Expired)));
+        assert_eq!(u.backoff_until, 0, "a refused key is no reason to wait");
+        assert!(u.snap.is_some(), "the last good data stays");
+        let banner = stale_banner(u.stale(AT + 120).unwrap(), u.key_error, Some(AT), AT + 120);
+        assert_eq!(banner, "? Data from 2 min ago · Session key expired: paste a new one (tray › Claude usage)");
+        assert_eq!(stale_lines(StaleReason::Missing, u.key_error), ["Session key expired: paste a new one"]);
+        // the sign-in expired too: both named
+        u.apply(parse_output("ERR|expired\nSRC|key\nKHTTP|401|", AT + 240), AT + 240);
+        let banner = stale_banner(u.stale(AT + 240).unwrap(), u.key_error, Some(AT), AT + 240);
+        assert_eq!(banner, "? Data from 4 min ago · Sign-in and session key expired: run Claude Code or paste a new key");
+        assert_eq!(stale_lines(StaleReason::Expired, u.key_error), ["Sign-in expired: run Claude Code to renew", "Session key expired: paste a new one"]);
+        // the key rate-limited: its Retry-After sets the back-off
+        u.apply(parse_output("ERR|expired\nSRC|key\nKHTTP|429|300", AT + 360), AT + 360);
+        assert_eq!(u.backoff_until, AT + 360 + 300);
+        assert_eq!(key_hint(StaleReason::Expired, StaleReason::RateLimited), "Claude Code sign-in expired, session key: server busy");
+        // a good answer clears both
+        u.apply(parse_output(&format!("ERR|expired\nSRC|key\nKBODY|{}", r#"{"five_hour":{"utilization":1.0}}"#), AT + 900), AT + 900);
+        assert_eq!((u.error, u.key_error, u.stale(AT + 900)), (None, None, None));
+        // no key stored: the old hints, unchanged
+        assert_eq!(stale_lines(StaleReason::Expired, None), ["Sign-in expired: run Claude Code to renew"]);
+    }
+
+    #[test]
+    fn the_key_file_is_dpapi_encrypted_and_powershell_can_read_it() {
+        let dir = crate::store::test_root().join("u7-dpapi");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.bin");
+        let key = fake_key();
+        let sealed = protect(key.as_bytes()).expect("DPAPI protect");
+        assert!(!sealed.windows(12).any(|w| key.as_bytes().windows(12).any(|k| k == w)), "no plain text in the file");
+        std::fs::write(&file, &sealed).unwrap();
+        // round trip in Rust
+        assert_eq!(unprotect(&std::fs::read(&file).unwrap()).as_deref(), Some(key.as_bytes()));
+        // not without Nock's entropy (plain DPAPI from another program)
+        assert_ne!(dpapi_plain(&sealed).as_deref(), Some(key.as_bytes()));
+        // and the fetch script's way: PowerShell's ProtectedData with the same entropy
+        let ps = format!(
+            "Add-Type -AssemblyName System.Security; $k=[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes({}),[Text.Encoding]::UTF8.GetBytes('{ENTROPY}'),'CurrentUser')); if($k -eq {}){{'SAME'}}else{{'DIFFERENT'}}",
+            ps_quote(&file.to_string_lossy()),
+            ps_quote(&key)
+        );
+        assert_eq!(crate::sys::powershell(&ps).unwrap_or_default().trim(), "SAME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DPAPI without Nock's entropy, for the test above.
+    fn dpapi_plain(data: &[u8]) -> Option<Vec<u8>> {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+            let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
+            Some(v)
+        }
+    }
+
+    #[test]
+    fn forgetting_the_key_deletes_the_file() {
+        // key_path() is in this test run's scratch data folder (store::data_dir)
+        assert!(key_path().starts_with(crate::store::test_root()));
+        std::fs::write(key_path(), protect(fake_key().as_bytes()).unwrap()).unwrap();
+        assert!(has_key());
+        assert!(key_setup(ORG_A).is_some());
+        assert_eq!(key_setup("not an org"), None, "no organization, no fallback");
+        assert!(forget_key());
+        assert!(!has_key() && key_setup(ORG_A).is_none());
+        assert!(!forget_key(), "nothing left to forget");
+    }
+
+    /// The answer of `claude.ai/api/organizations/{org}/usage`, recorded on 1 Dec 2026 with the
+    /// session key (no ids in it; spend and credit fields blanked).
+    const RECORDED_CLAUDE_AI: &str = include_str!("testdata/claude_ai_usage.json");
+
+    #[test]
+    fn the_claude_ai_answer_maps_like_the_claude_code_one() {
+        let f = parse_output(&format!("ERR|missing\nSRC|key\nKBODY|{RECORDED_CLAUDE_AI}"), AT);
+        let s = f.result.expect("the recorded answer parses");
+        assert_eq!(s.source, Source::SessionKey);
+        assert_eq!(s.plan, None, "claude.ai names no plan; the tab then says just \"Claude\"");
+        let l: Vec<(&str, &str, f32)> = s.limits.iter().map(|l| (l.kind.as_str(), l.name.as_str(), l.percent)).collect();
+        assert_eq!(l, [("session", "5-hour", 21.0), ("weekly_all", "Weekly", 56.0), ("weekly_scoped", "Fable", 14.0)]);
+        assert!(s.limits.iter().all(|l| l.resets_at.is_some()));
+        let p: Vec<(&str, f32)> = s.products.iter().map(|p| (p.name.as_str(), p.percent)).collect();
+        assert_eq!(p, [("Claude Code", 24.0), ("Chats", 0.0), ("Cowork", 76.0), ("Other", 0.0)]);
+        // and in the bar, per-model on
+        let u = Usage { snap: Some(s), ..Default::default() };
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, true).unwrap().label(), "5h 21% · Wk 56% · Fable 14%");
+    }
+
+    // --------------------------------------------- U7: per-model limits in the bar
+
+    #[test]
+    fn bar_labels() {
+        assert_eq!(short_name(&lim("session", "5-hour", 1.0, None)), "5h");
+        assert_eq!(short_name(&lim("weekly_all", "Weekly", 1.0, None)), "Wk");
+        assert_eq!(short_name(&lim("weekly_scoped", "Fable", 1.0, None)), "Fable");
+        let mut old = lim("five_hour", "5-hour", 1.0, None);
+        assert_eq!(short_name(&old), "5h");
+        old.kind = "seven_day".into();
+        assert_eq!(short_name(&old), "Wk");
+    }
+
+    #[test]
+    fn per_model_limits_on_and_off() {
+        let u = std3(11.0, 53.0, 11.0);
+        // on: every limit, server order
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, true).unwrap().label(), "5h 11% · Wk 53% · Fable 11%");
+        // off: as before
+        assert_eq!(bar_view(&u, 1, 70, 90, AT, false).unwrap().label(), "5h 11% · Wk 53%");
+        let names = |v: BarView| match v.shape {
+            Shape::Bars(b) => b.into_iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
+            s => panic!("{s:?}"),
+        };
+        assert_eq!(names(bar_view(&u, 2, 70, 90, AT, true).unwrap()), ["5h", "Wk", "Fable"]);
+        assert_eq!(names(bar_view(&u, 2, 70, 90, AT, false).unwrap()), ["5h", "Wk"]);
+        // ring and "only when close" are the same either way
+        for style in [3, 4] {
+            assert_eq!(bar_view(&u, style, 70, 90, AT, true), bar_view(&u, style, 70, 90, AT, false), "style {style}");
+        }
+        let close = std3(11.0, 20.0, 75.0);
+        assert_eq!(bar_view(&close, 3, 70, 90, AT, true).unwrap().label(), "▲ Fable 75%");
+        assert_eq!(bar_view(&close, 1, 70, 90, AT, true).unwrap().label(), "▲ 5h 11% · Wk 20% · Fable 75%");
+        // critical: the one loud chip, either way
+        assert_eq!(bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT, true), bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT, false));
+        // only 5-hour and weekly: nothing extra to drop
+        let two = usage(vec![lim("session", "5-hour", 11.0, Some(600)), lim("weekly_all", "Weekly", 53.0, Some(86400))]);
+        assert_eq!(bar_view(&two, 1, 70, 90, AT, true).unwrap().fewer, None);
+        // stale: the age suffix on the long form too (the 5-hour window ended meanwhile)
+        let mut s = std3(11.0, 53.0, 11.0);
+        s.error = Some(StaleReason::Expired);
+        assert_eq!(bar_view(&s, 1, 70, 90, AT + 2 * 3600, true).unwrap().label(), "5h – · Wk 53% · Fable 11% ? 2h");
+    }
+
+    #[test]
+    fn narrow_screens_drop_per_model_limits_first() {
+        let u = std3(11.0, 53.0, 11.0);
+        let width = |v: &BarView| match &v.shape {
+            Shape::Bars(b) => b.len() as f32 * 40.0,
+            _ => v.label().chars().count() as f32,
+        };
+        let fits = |style: u8, room: f32| fit(&bar_view(&u, style, 70, 90, AT, true).unwrap(), room, width).map(|v| v.label());
+        assert_eq!(fits(1, 100.0).as_deref(), Some("5h 11% · Wk 53% · Fable 11%"));
+        assert_eq!(fits(1, 26.0).as_deref(), Some("5h 11% · Wk 53%"), "per-model goes first");
+        assert_eq!(fits(1, 14.0).as_deref(), Some("5h 11%"), "then the old steps");
+        assert_eq!(fits(1, 3.0).as_deref(), Some("11%"));
+        assert_eq!(fits(1, 2.0), None);
+        // mini bars: three bars, then two, then the text forms
+        let bars = |room: f32| fit(&bar_view(&u, 2, 70, 90, AT, true).unwrap(), room, width).map(|v| match v.shape {
+            Shape::Bars(b) => format!("{} bars", b.len()),
+            _ => v.label(),
+        });
+        assert_eq!(bars(120.0).as_deref(), Some("3 bars"));
+        assert_eq!(bars(80.0).as_deref(), Some("2 bars"));
+        assert_eq!(bars(20.0).as_deref(), Some("5h 11% · Wk 53%"));
     }
 }

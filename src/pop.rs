@@ -455,6 +455,7 @@ impl App {
         let usage_snap = self.usage.snap.clone();
         let usage_now = crate::usage::now_utc();
         let usage_stale = self.usage.stale(usage_now);
+        let usage_key_error = self.usage.key_error;
         let (usage_warn, usage_crit) = (self.cfg.usage_warn, self.cfg.usage_crit);
         let phase = self.link_phase;
         let link_msg = self.link_msg.clone();
@@ -529,7 +530,7 @@ impl App {
         match kind {
             // only ever shown as the hover tooltip
             BarAct::Usage => {
-                use crate::usage::{countdown, ended, level, local_day_time, local_offset_at, stale_text, updated_text, Level, DASH, ENDED_SHORT};
+                use crate::usage::{countdown, ended, level, local_day_time, local_offset_at, stale_lines, updated_text, Level, DASH, ENDED_SHORT};
                 let now = usage_now;
                 // secondary text: the theme's 50% black is only 3.5:1 on the light surface
                 let t2 = if light { Color(0.07, 0.07, 0.08, 0.66) } else { th.t2 };
@@ -544,8 +545,11 @@ impl App {
                 y += 30.0;
                 // stale: say so first
                 if let Some(r) = usage_stale {
-                    ops.push(note(format!("? {}", stale_text(r)), y, amber));
-                    y += 24.0;
+                    for s in stale_lines(r, usage_key_error) {
+                        ops.push(note(format!("? {s}"), y, amber));
+                        y += 22.0;
+                    }
+                    y += 2.0;
                 }
                 match usage_snap.as_ref().filter(|s| !s.limits.is_empty()) {
                     None => {
@@ -578,6 +582,8 @@ impl App {
                         ops.push(line(y));
                         y += 6.0;
                         ops.push(note(updated_text(s.fetched_at, now), y, t2));
+                        y += 22.0;
+                        ops.push(note(s.source.text().into(), y, t2));
                         y += 22.0;
                     }
                 }

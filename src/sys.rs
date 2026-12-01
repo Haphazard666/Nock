@@ -1135,6 +1135,42 @@ pub fn clipboard_text(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// A Windows notification from Nock's tray icon (uID 1, added by win_main), without a sound.
+pub fn tray_note(hwnd: HWND, title: &str, text: &str) {
+    unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+            ..Default::default()
+        };
+        let t: Vec<u16> = title.encode_utf16().take(nid.szInfoTitle.len() - 1).collect();
+        nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+        let m: Vec<u16> = text.encode_utf16().take(nid.szInfo.len() - 1).collect();
+        nid.szInfo[..m.len()].copy_from_slice(&m);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+/// Changes every time anything is copied.
+pub fn clipboard_seq() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Empty the clipboard.
+pub fn clear_clipboard(hwnd: HWND) -> bool {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let ok = EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 pub fn set_clipboard_text(hwnd: HWND, s: &str) -> bool {
     unsafe {
         let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
