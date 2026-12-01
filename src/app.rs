@@ -244,8 +244,10 @@ pub struct TabItem {
 }
 
 /// The Tabs menu for these shown tabs: every tab in order, which are on, which can change,
-/// and whether the row is full ("Hide a tab to add one"). Capacity is the real row width.
-pub fn tab_menu(shown: &[Page]) -> (Vec<TabItem>, bool) {
+/// and whether the row is full ("Hide a tab to add one"). `shown` = the tabs drawn
+/// ([`App::row_pages`]); capacity is the real row width with the measured labels `px`.
+/// A tab config.ini lists but that has no room is unticked and greyed out.
+pub fn tab_menu(shown: &[Page], px: &crate::ui::TabPx) -> (Vec<TabItem>, bool) {
     let items: Vec<TabItem> = PAGES
         .iter()
         .map(|&p| {
@@ -254,7 +256,7 @@ pub fn tab_menu(shown: &[Page]) -> (Vec<TabItem>, bool) {
                 shown.len() > 1
             } else {
                 let with: Vec<Page> = PAGES.iter().copied().filter(|q| *q == p || shown.contains(q)).collect();
-                crate::ui::tab_row_fits(&with)
+                crate::ui::tab_row_fits(&with, px)
             };
             TabItem { page: p, shown: on, enabled }
         })
@@ -650,6 +652,8 @@ pub struct App {
     /// The clipboard's sequence number when a session key was read from it: cleared after
     /// the key is saved only if nothing was copied since.
     pub key_clip_seq: Option<u32>,
+    /// [`Self::tab_px`]'s cache: (scale it was measured at, widths).
+    tab_px_cache: std::cell::Cell<(f32, crate::ui::TabPx)>,
     pub seek_frac: Option<f32>,
     tracking: bool,
 
@@ -858,6 +862,7 @@ impl App {
             usage: Default::default(),
             usage_click: None,
             key_clip_seq: None,
+            tab_px_cache: std::cell::Cell::new((0.0, [0.0; 11])),
             cpu_prev: (0, 0),
             seek_frac: None,
             tracking: false,
@@ -1891,8 +1896,8 @@ impl App {
     /// Tray Tabs menu: show or hide a tab's button. The last tab can't be hidden and a tab
     /// can't be added when the row has no room (the menu greys those out too).
     pub fn toggle_tab(&mut self, p: Page) {
-        let shown = self.pages();
-        let (items, _) = tab_menu(&shown);
+        let shown = self.row_pages();
+        let (items, _) = tab_menu(&shown, &self.tab_px());
         let Some(item) = items.iter().find(|i| i.page == p) else { return };
         if !item.enabled {
             return;
@@ -2020,8 +2025,12 @@ impl App {
     /// A usage fetch finished (`WM_USAGE`). Keeps the last good data when it failed.
     /// Nothing is drawn from it yet (U2 and U3 read `self.usage`).
     pub fn on_usage(&mut self) {
-        let Some(f) = crate::usage::take() else { return };
+        let Some(mut f) = crate::usage::take() else { return };
         let now = crate::usage::now_utc();
+        // the plan name: remembered from Claude Code, shown with session-key data too
+        if crate::usage::remember_plan(&mut f, &mut self.cfg.usage_plan) {
+            store::save_config(&self.cfg);
+        }
         let failure = f.result.as_ref().err().cloned();
         self.usage.apply(f, now);
         self.render_bar();
@@ -2497,7 +2506,7 @@ impl App {
         }
         if y < crate::ui::CONTENT_Y {
             // over the tab row: switch pages
-            let pages = self.pages();
+            let pages = self.row_pages();
             let i = pages.iter().position(|p| *p == self.page).unwrap_or(0) as i32;
             let n = (i + if delta < 0 { 1 } else { -1 }).clamp(0, pages.len() as i32 - 1);
             self.select_page(pages[n as usize]);
@@ -2869,6 +2878,23 @@ impl App {
     }
 
     // --------------------------------------------------------------- radio --
+
+    /// The tab buttons' widths, measured with the row's font at the current scale (once per
+    /// scale: a move to a monitor with another DPI measures again).
+    pub fn tab_px(&self) -> crate::ui::TabPx {
+        let (s, px) = self.tab_px_cache.get();
+        if s == self.scale {
+            return px;
+        }
+        let px = crate::ui::measure_tabs(&self.gfx);
+        self.tab_px_cache.set((self.scale, px));
+        px
+    }
+
+    /// The tabs drawn in the row: [`Self::pages`] with any that don't fit left off the end.
+    pub fn row_pages(&self) -> Vec<Page> {
+        crate::ui::fit_row(&self.pages(), &self.tab_px())
+    }
 
     /// The tabs shown, in order (`radio=0` leaves out the Radio tab).
     pub fn pages(&self) -> Vec<Page> {
@@ -3439,9 +3465,9 @@ impl App {
 
     /// Put the tab highlight straight under the current page (no slide).
     pub(crate) fn snap_tab(&mut self) {
-        let pages = self.pages();
+        let pages = self.row_pages();
         if let Some(i) = pages.iter().position(|p| *p == self.page) {
-            let r = crate::ui::tab_rects(&pages)[i];
+            let r = crate::ui::tab_rects(&pages, &self.tab_px())[i];
             self.tab_x = r.x;
             self.tab_w = r.w;
         } else {
@@ -3458,9 +3484,9 @@ impl App {
             return fading;
         }
         let mut busy = false;
-        let pages = self.pages();
+        let pages = self.row_pages();
         if let Some(i) = pages.iter().position(|p| *p == self.page) {
-            let r = crate::ui::tab_rects(&pages)[i];
+            let r = crate::ui::tab_rects(&pages, &self.tab_px())[i];
             let k = (dt * 20.0).min(1.0);
             self.tab_x += (r.x - self.tab_x) * k;
             self.tab_w += (r.w - self.tab_w) * k;
@@ -4572,11 +4598,24 @@ mod radio_tests {
         assert!(!arms_hover_expand(false, true));
     }
 
+    /// The tab widths as the row really measures them, at `scale`.
+    fn real_px(scale: f32) -> crate::ui::TabPx {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let g = crate::gfx::Gfx::new((EXP_W * scale) as i32, (60.0 * scale) as i32, scale).expect("gfx");
+        crate::ui::measure_tabs(&g)
+    }
+
+    /// The widths measured at every scale (Segoe UI, the row's small font): all eleven need
+    /// 558 px, the row has 508; the ten without Usage fit.
+    const PX: crate::ui::TabPx = [50.0, 32.0, 61.0, 48.0, 42.0, 68.0, 43.0, 43.0, 53.0, 49.0, 49.0];
+
     #[test]
     fn tab_picker_defaults_and_capacity() {
         // the default row: the ten tabs without Usage. It is full, so Usage is greyed out.
         let def: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Usage).collect();
-        let (items, full) = tab_menu(&def);
+        let (items, full) = tab_menu(&def, &PX);
         assert!(full, "the default row is full");
         assert_eq!(items.len(), 11);
         assert_eq!(items.last().map(|i| i.page), Some(Page::Usage), "Usage is last");
@@ -4585,19 +4624,19 @@ mod radio_tests {
         assert!(items.iter().filter(|i| i.shown).all(|i| i.enabled), "every shown tab can be hidden");
         // hide Games: now there is room for Usage
         let less: Vec<Page> = def.iter().copied().filter(|p| *p != Page::Game).collect();
-        let (items, full) = tab_menu(&less);
+        let (items, full) = tab_menu(&less, &PX);
         assert!(!full);
         assert!(items.iter().find(|i| i.page == Page::Usage).unwrap().enabled);
         // ...and once Usage is in, the row is full again and Games is greyed out
         let with: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Game).collect();
-        let (items, full) = tab_menu(&with);
+        let (items, full) = tab_menu(&with, &PX);
         assert!(full);
         assert!(!items.iter().find(|i| i.page == Page::Game).unwrap().enabled);
     }
 
     #[test]
     fn the_last_tab_cannot_be_hidden() {
-        let (items, full) = tab_menu(&[Page::Media]);
+        let (items, full) = tab_menu(&[Page::Media], &PX);
         assert!(!full);
         for i in &items {
             assert_eq!(i.enabled, i.page != Page::Media, "{:?}", i.page);
@@ -4606,20 +4645,49 @@ mod radio_tests {
 
     #[test]
     fn the_picker_never_allows_an_overflowing_row() {
-        // every set of tabs (2^11): if it fits, each tab the menu lets you add still fits
-        for mask in 1u32..(1 << PAGES.len()) {
-            let shown: Vec<Page> = PAGES.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, p)| *p).collect();
-            if !crate::ui::tab_row_fits(&shown) {
-                continue;
-            }
-            let (items, _) = tab_menu(&shown);
-            for it in items.iter().filter(|i| !i.shown && i.enabled) {
-                let with: Vec<Page> = PAGES.iter().copied().filter(|p| *p == it.page || shown.contains(p)).collect();
-                let rects = crate::ui::tab_rects(&with);
+        // with the real font at every scale, every set of tabs (2^11): the drawn row never
+        // touches the pin or the collapse button, and each tab the menu lets you add still fits
+        for scale in [1.0, 1.25, 1.5, 1.75] {
+            let px = real_px(scale);
+            for mask in 1u32..(1 << PAGES.len()) {
+                let config: Vec<Page> = PAGES.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, p)| *p).collect();
+                let shown = crate::ui::fit_row(&config, &px);
+                let rects = crate::ui::tab_rects(&shown, &px);
                 let last = rects.last().unwrap();
-                assert!(rects[0].x >= 46.0 - 0.01 && last.x + last.w <= EXP_W - 46.0 + 0.01, "{with:?}");
+                assert!(rects[0].x >= 46.0 - 0.01 && last.x + last.w <= EXP_W - 46.0 + 0.01, "{scale} {shown:?}");
+                let (items, _) = tab_menu(&shown, &px);
+                for it in items.iter().filter(|i| !i.shown && i.enabled) {
+                    let with: Vec<Page> = PAGES.iter().copied().filter(|p| *p == it.page || shown.contains(p)).collect();
+                    let rects = crate::ui::tab_rects(&with, &px);
+                    let last = rects.last().unwrap();
+                    assert!(rects[0].x >= 46.0 - 0.01 && last.x + last.w <= EXP_W - 46.0 + 0.01, "{scale} {with:?}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn an_overflowing_config_is_cut_from_the_end_and_greyed_in_the_menu() {
+        // Yuval's config: every tab on (tabs_hidden empty). Measured, eleven don't fit.
+        for scale in [1.0, 1.25, 1.5, 1.75] {
+            let px = real_px(scale);
+            println!("scale {scale}: {px:?}");
+            assert!(!crate::ui::tab_row_fits(&PAGES, &px), "{scale}: all eleven fit after all?");
+            let row = crate::ui::fit_row(&PAGES, &px);
+            assert_eq!(row, PAGES[..row.len()].to_vec(), "dropped from the end");
+            assert!(row.len() < PAGES.len() && !row.is_empty());
+            let (items, full) = tab_menu(&row, &px);
+            assert!(full);
+            for it in &items {
+                let drawn = row.contains(&it.page);
+                assert_eq!(it.shown, drawn, "{:?}", it.page);
+                if !drawn {
+                    assert!(!it.enabled, "{:?}: no room, greyed out", it.page);
+                }
+            }
+        }
+        // the first tab always stays, however narrow
+        assert_eq!(crate::ui::fit_row(&PAGES, &[900.0; 11]), [Page::Media]);
     }
 
     #[test]
@@ -4636,7 +4704,7 @@ mod radio_tests {
     fn all_tabs_fit_the_tab_row() {
         // every tab that can be in the row (the Usage page has none, see `App::pages`)
         let row: Vec<Page> = PAGES.iter().copied().filter(|p| *p != Page::Usage).collect();
-        let rects = crate::ui::tab_rects(&row);
+        let rects = crate::ui::tab_rects(&row, &PX);
         assert_eq!(rects.len(), row.len());
         let last = rects.last().unwrap();
         assert!(rects[0].x >= 46.0 - 0.01 && last.x + last.w <= EXP_W - 46.0 + 0.01, "{rects:?}");
@@ -5478,6 +5546,85 @@ mod preview {
         buddy_shot("buddy_courier_say", 7, 1, 4, 1.0, Some("Delivery's late. Again."));
         buddy_shot("buddy_necro_say", 8, 1, 4, 1.0, Some("Death is a pause."));
         std::fs::write(format!("{dir}/coords.json"), format!("{{\n  \"bar\": {{ {} }},\n  \"tabs\": {{ {} }}\n}}", hits.join(", "), tabs.join(", "))).unwrap();
+    }
+
+    /// U8: the tab row with every tab configured (Yuval's config) at 100 to 175%, and the ring
+    /// style (a ring per limit) in each state, per-model on and off, at three widths.
+    /// PREVIEW_DIR=... cargo test preview::render_usage_u8 -- --ignored
+    #[test]
+    #[ignore]
+    fn render_usage_u8() {
+        use crate::bar::{Bar, BAR_H};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
+        let save = |name: &str, x0: i32, w: i32, h: i32, stride: i32, buf: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(w as u32).to_le_bytes());
+            out.extend_from_slice(&(h as u32).to_le_bytes());
+            for y in 0..h {
+                let row = ((y * stride + x0) * 4) as usize;
+                out.extend_from_slice(&buf[row..row + (w * 4) as usize]);
+            }
+            std::fs::write(format!("{dir}/{name}.raw"), out).unwrap();
+        };
+        let now = crate::usage::now_utc();
+        // the tab row, every tab configured, Media open; the top 48 px of the panel
+        for scale in [1.0f32, 1.25, 1.5, 1.75] {
+            let mut a = App::new(HWND::default(), scale).expect("app");
+            a.cfg.tabs_hidden.clear();
+            a.cfg.usage_style = 1;
+            a.usage = crate::usage::fixture("normal", now).unwrap();
+            a.expanded = true;
+            a.sw = Spring::new(EXP_W);
+            a.sh = Spring::new(EXP_H);
+            a.page = Page::Media;
+            a.snap_tab();
+            let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+            a.gfx.begin(pw, ph).unwrap();
+            let mut hits = Vec::new();
+            crate::ui::draw(&a, EXP_W, EXP_H, &mut hits);
+            let _ = a.gfx.end();
+            let (bw, _bh, buf) = a.gfx.snapshot();
+            save(&format!("tabrow_{}pct", (scale * 100.0) as i32), 0, pw, (48.0 * scale) as i32, bw, &buf);
+        }
+        // rings
+        let scale = 2.0f32;
+        let mut a = App::new(HWND::default(), scale).expect("app");
+        a.cfg.top_bar = true;
+        a.hidden = false;
+        a.has_volume = true;
+        a.radios.wifi = Some(true);
+        a.radios.bluetooth = Some(true);
+        a.stats = Some((6, 49));
+        a.cfg.usage_style = 3;
+        let bar_h = (BAR_H * scale).round() as i32;
+        for width in [1440.0f32, 1600.0, 2560.0] {
+            a.mon = RECT { left: 0, top: 0, right: (width * scale) as i32, bottom: (900.0 * scale) as i32 };
+            let crop_w = ((width / 2.0) * scale) as i32;
+            for (theme, light) in [("dark", false), ("light", true)] {
+                if light && width < 2000.0 {
+                    continue;
+                }
+                a.bar = Bar::new(HWND::default(), a.mon.right, scale);
+                {
+                    let b = a.bar.as_mut().unwrap();
+                    b.app_name = "Visual Studio Code".into();
+                    b.battery = Some((89, false));
+                    b.light = light;
+                }
+                for state in ["keysource", "close", "crit", "stale", "stale15h"] {
+                    for (mname, models) in [("models_on", true), ("models_off", false)] {
+                        a.cfg.usage_bar_models = models;
+                        a.usage = crate::usage::fixture(state, now).unwrap();
+                        a.render_bar();
+                        let (bw, _bh, buf) = a.bar.as_ref().unwrap().snapshot();
+                        save(&format!("{theme}_{}_rings_{state}_{mname}", width as i32), a.mon.right - crop_w, crop_w, bar_h, bw, &buf);
+                    }
+                }
+            }
+        }
     }
 
     /// U7: the chip with per-model limits on and off at three screen widths, and the Usage tab

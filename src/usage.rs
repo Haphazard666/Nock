@@ -379,6 +379,34 @@ $cc
     s
 }
 
+/// The plan name ("Max 5x") is only in Claude Code's credentials file. Remember the last one
+/// seen in `stored` (config's `usage_plan`, not a secret), and give it to a fetch that has
+/// none (the session key read the data, and there is no Claude Code sign-in at all).
+/// True when `stored` changed and should be saved.
+pub fn remember_plan(f: &mut Fetched, stored: &mut String) -> bool {
+    match &f.plan {
+        Some(p) => {
+            let p = clean_plan(p);
+            let changed = !p.is_empty() && *stored != p;
+            if changed {
+                *stored = p;
+            }
+            changed
+        }
+        None => {
+            if !stored.is_empty() {
+                f.plan = Some(stored.clone());
+            }
+            false
+        }
+    }
+}
+
+/// A plan name as config may hold it: one short line.
+pub fn clean_plan(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string()
+}
+
 /// Turn the script's output into a result. `now` becomes the snapshot's `fetched_at`.
 /// When the session key was tried, its answer wins if it is good; otherwise the token's
 /// failure stays the main reason and the key's is added to it.
@@ -958,8 +986,19 @@ pub enum Shape {
     Text,
     /// Style b: a label and a fill fraction (0 to 1) per bar; `true` = that limit is at warn or over.
     Bars(Vec<(String, f32, bool)>),
-    /// Style c: a ring filled to this fraction (0 to 1), before the text.
-    Ring(f32),
+    /// Style c: one ring per limit, each followed by its text ("5h 24%", "▲ Wk 74%", "5h –").
+    Rings(Vec<RingItem>),
+}
+
+/// One ring of style c.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RingItem {
+    /// "5h 24%", "▲ Wk 74%", or without labels "24%"; "5h –" for a window that ended.
+    pub text: String,
+    /// Fill, 0 to 1 (0 for an ended window).
+    pub frac: f32,
+    /// At warn or over: the ring and its text turn amber.
+    pub warm: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1012,13 +1051,21 @@ pub fn fit(v: &BarView, room: f32, width: impl Fn(&BarView) -> f32) -> Option<Ba
 /// style off, style d while every limit is under `warn`, or no data and nothing failed yet.
 /// `models`: the text and bar styles show every limit in server order ("5h 11% · Wk 53% ·
 /// Fable 11%"), with the 5-hour and weekly item as the narrower fallback.
+/// Style c narrows in steps: every ring, then 5-hour and weekly only, then rings without
+/// labels ("◔ 24%  ◔ 57%"), then the text forms.
 pub fn bar_view(u: &Usage, style: u8, warn: u8, crit: u8, now: i64, models: bool) -> Option<BarView> {
-    let base = bar_view_of(u, style, warn, crit, now, false)?;
-    if !models || !matches!(style, 1 | 2) {
+    let mut base = bar_view_of(u, style, warn, crit, now, false, true)?;
+    if matches!(base.shape, Shape::Rings(_)) {
+        if let Some(bare) = bar_view_of(u, style, warn, crit, now, false, false) {
+            base.shorter = Vec::new();
+            base.fewer = Some(Box::new(bare));
+        }
+    }
+    if !models || !matches!(style, 1..=3) {
         return Some(base);
     }
-    match bar_view_of(u, style, warn, crit, now, true) {
-        Some(all) if all != base => Some(BarView { fewer: Some(Box::new(base)), ..all }),
+    match bar_view_of(u, style, warn, crit, now, true, true) {
+        Some(all) if all.shape != base.shape || all.text != base.text => Some(BarView { shorter: Vec::new(), fewer: Some(Box::new(base)), ..all }),
         _ => Some(base),
     }
 }
@@ -1028,7 +1075,7 @@ pub fn shown_limits(s: &UsageSnapshot, all: bool) -> Vec<&Limit> {
     if all { s.limits.iter().collect() } else { main_pair(s) }
 }
 
-fn bar_view_of(u: &Usage, style: u8, warn: u8, crit: u8, now: i64, all: bool) -> Option<BarView> {
+fn bar_view_of(u: &Usage, style: u8, warn: u8, crit: u8, now: i64, all: bool, labels: bool) -> Option<BarView> {
     if style == 0 || style > 4 {
         return None;
     }
@@ -1118,7 +1165,29 @@ fn bar_view_of(u: &Usage, style: u8, warn: u8, crit: u8, now: i64, all: bool) ->
             shorter.dedup();
             view(String::new(), Shape::Bars(bars), shorter)
         }
-        3 => view(pct(top), Shape::Ring((top.percent / 100.0).clamp(0.0, 1.0)), forms(vec![pct(top), pct_only(top)])),
+        3 => {
+            // one ring per limit; the warning marks go on each ring's own text
+            let items: Vec<RingItem> = pair
+                .iter()
+                .map(|l| {
+                    let lvl = if gone(l) { Level::Normal } else { level(l.percent, warn, crit) };
+                    let mark = match lvl {
+                        Level::Crit => "! ",
+                        Level::Close => "▲ ",
+                        Level::Normal => "",
+                    };
+                    let text = if labels { format!("{mark}{}", pct(l)) } else { format!("{mark}{}", pct_only(l)) };
+                    let frac = if gone(l) { 0.0 } else { (l.percent / 100.0).clamp(0.0, 1.0) };
+                    RingItem { text, frac, warm: lvl != Level::Normal }
+                })
+                .collect();
+            let text = items.iter().map(|i| format!("\u{25D4} {}", i.text)).collect::<Vec<_>>().join("  ");
+            // too narrow for rings: the text forms of style a
+            let mut shorter = forms(vec![main_pair(s).iter().map(|l| pct(l)).collect::<Vec<_>>().join(" · ")]);
+            shorter.extend(if lv == Level::Close { warn_forms(false) } else { normal_forms(main_pair(s)[0]) });
+            shorter.dedup();
+            Some(BarView { level: lv, stale, prefix: String::new(), text, suffix: suffix.clone(), shape: Shape::Rings(items), shorter, fewer: None })
+        }
         _ => (lv == Level::Close).then(|| BarView { level: lv, stale, prefix: prefix.into(), text: format!("{} · {when_long}", pct(top)), suffix: suffix.clone(), shape: Shape::Text, shorter: warn_forms(true), fewer: None }),
     }
 }
@@ -1719,7 +1788,8 @@ mod tests {
         assert_eq!(b.label(), "");
         assert_eq!(b.shape, Shape::Bars(vec![("5h".into(), 0.29, false), ("Wk".into(), 0.41, false)]));
         let c = bar_view(&u, 3, 70, 90, AT, false).unwrap();
-        assert_eq!((c.label(), c.shape), ("Wk 41%".into(), Shape::Ring(0.41)));
+        assert_eq!(c.label(), "◔ 5h 29%  ◔ Wk 41%");
+        assert_eq!(c.shape, Shape::Rings(vec![RingItem { text: "5h 29%".into(), frac: 0.29, warm: false }, RingItem { text: "Wk 41%".into(), frac: 0.41, warm: false }]));
         assert_eq!(bar_view(&u, 4, 70, 90, AT, false), None, "style d hides below warn");
     }
 
@@ -1731,7 +1801,8 @@ mod tests {
         assert_eq!(b.prefix, "▲ ");
         assert_eq!(b.shape, Shape::Bars(vec![("5h".into(), 0.74, true), ("Wk".into(), 0.41, false)]));
         let c = bar_view(&u, 3, 70, 90, AT, false).unwrap();
-        assert_eq!((c.label(), c.shape), ("▲ 5h 74%".into(), Shape::Ring(0.74)));
+        assert_eq!(c.label(), "◔ ▲ 5h 74%  ◔ Wk 41%");
+        assert_eq!((c.level, c.prefix.as_str()), (Level::Close, ""), "the mark is on the ring's own text");
         assert_eq!(bar_view(&u, 4, 70, 90, AT, false).unwrap().label(), "▲ 5h 74% · resets in 20m");
     }
 
@@ -1863,8 +1934,11 @@ mod tests {
         // bars and ring fall back to text
         let b = bar_view(&std3(29.0, 41.0, 4.0), 2, 70, 90, AT, false).unwrap();
         assert_eq!(b.shorter, ["5h 29% · Wk 41%", "5h 29%", "29%"]);
+        // rings: without labels first, then the text forms
         let c = bar_view(&std3(29.0, 41.0, 4.0), 3, 70, 90, AT, false).unwrap();
-        assert_eq!(c.shorter, ["Wk 41%", "41%"]);
+        let bare = c.fewer.as_deref().unwrap();
+        assert_eq!(bare.label(), "◔ 29%  ◔ 41%");
+        assert_eq!(bare.shorter, ["5h 29% · Wk 41%", "5h 29%", "29%"]);
         // stale keeps its " ?" on every step
         let mut s = std3(93.0, 41.0, 4.0);
         s.error = Some(StaleReason::Network);
@@ -2084,7 +2158,7 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         assert!(v.shorter.iter().all(|s| s.ends_with(" ? 15h")), "{:?}", v.shorter);
         // the ring style too, and old data (no failure) the same
         let fresh = usage(vec![lim("session", "5-hour", 0.0, None), lim("weekly_all", "Weekly", 50.0, Some(3 * 86400))]);
-        assert_eq!(bar_view(&fresh, 3, 70, 90, AT + 2 * 3600, false).unwrap().label(), "Wk 50% ? 2h");
+        assert_eq!(bar_view(&fresh, 3, 70, 90, AT + 2 * 3600, false).unwrap().label(), "◔ 5h 0%  ◔ Wk 50% ? 2h");
         // not stale: no age, whatever the age
         assert_eq!(bar_view(&fresh, 1, 70, 90, AT + 5 * 60, false).unwrap().label(), "5h 0% · Wk 50%");
         // the age itself
@@ -2114,7 +2188,7 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
             s => panic!("{s:?}"),
         }
         // ring: the highest window still running
-        assert_eq!(bar_view(&u, 3, 70, 90, now, false).unwrap().label(), "Wk 50% ? 15h");
+        assert_eq!(bar_view(&u, 3, 70, 90, now, false).unwrap().label(), "◔ 5h –  ◔ Wk 50% ? 15h");
         // only when close: nothing is close any more
         assert_eq!(bar_view(&u, 4, 70, 90, now, false), None);
         // the tab
@@ -2373,6 +2447,90 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         assert_eq!(bar_view(&u, 1, 70, 90, AT, true).unwrap().label(), "5h 21% · Wk 56% · Fable 14%");
     }
 
+    #[test]
+    fn the_plan_name_is_remembered_from_claude_code_and_used_for_the_key() {
+        let mut stored = String::new();
+        // never seen: nothing to show ("Claude")
+        let mut f = parse_output("ERR|missing\nSRC|key\nKBODY|{\"five_hour\":{\"utilization\":1.0}}", AT);
+        assert!(!remember_plan(&mut f, &mut stored));
+        assert_eq!(f.plan, None);
+        let mut u = Usage::default();
+        u.apply(f, AT);
+        assert_eq!(tab_title(u.snap.as_ref()), "Claude");
+        // the Claude Code source names it (even when its token has expired): remembered
+        let mut f = parse_output("PLAN|max|default_claude_max_5x\nERR|expired", AT);
+        assert!(remember_plan(&mut f, &mut stored));
+        assert_eq!(stored, "Max 5x");
+        assert!(!remember_plan(&mut f, &mut stored), "the same name: nothing to save");
+        // later only the key works: the remembered name is shown
+        let mut f = parse_output("ERR|missing\nSRC|key\nKBODY|{\"five_hour\":{\"utilization\":1.0}}", AT + 60);
+        assert!(!remember_plan(&mut f, &mut stored));
+        u.apply(f, AT + 60);
+        let s = u.snap.as_ref().unwrap();
+        assert_eq!((s.source, tab_title(Some(s))), (Source::SessionKey, "Claude · Max 5x".to_string()));
+        // a new plan replaces it
+        let mut f = parse_output("PLAN|max|default_claude_max_20x\nERR|expired", AT);
+        assert!(remember_plan(&mut f, &mut stored));
+        assert_eq!(stored, "Max 20x");
+        assert_eq!(clean_plan(" Max\n5x\r "), "Max5x");
+    }
+
+    // ------------------------------------------------- U8: a ring per limit
+
+    fn rings(v: &BarView) -> Vec<(String, f32, bool)> {
+        match &v.shape {
+            Shape::Rings(r) => r.iter().map(|i| (i.text.clone(), i.frac, i.warm)).collect(),
+            s => panic!("not rings: {s:?}"),
+        }
+    }
+
+    #[test]
+    fn ring_style_has_a_ring_per_limit_with_its_own_state() {
+        // normal: every limit in server order, per-model on
+        let v = bar_view(&std3(24.0, 57.0, 15.0), 3, 70, 90, AT, true).unwrap();
+        assert_eq!(v.label(), "◔ 5h 24%  ◔ Wk 57%  ◔ Fable 15%");
+        assert_eq!(rings(&v), [("5h 24%".into(), 0.24, false), ("Wk 57%".into(), 0.57, false), ("Fable 15%".into(), 0.15, false)]);
+        // close: only that ring is amber, with ▲ on its own text; the chip is not
+        let v = bar_view(&std3(24.0, 74.0, 15.0), 3, 70, 90, AT, true).unwrap();
+        assert_eq!(rings(&v)[1], ("▲ Wk 74%".into(), 0.74, true));
+        assert!(!rings(&v)[0].2 && !rings(&v)[2].2);
+        assert_eq!((v.level, v.prefix.as_str()), (Level::Close, ""));
+        // critical: still the one loud chip
+        let v = bar_view(&std3(24.0, 93.0, 15.0), 3, 70, 90, AT, true).unwrap();
+        assert_eq!((v.label(), v.shape), ("! Wk 93% · resets in 3d 0h".into(), Shape::Text));
+        // stale: grey (the chip's stale flag), with the age after the last ring
+        let mut s = std3(24.0, 57.0, 15.0);
+        s.error = Some(StaleReason::Expired);
+        let v = bar_view(&s, 3, 70, 90, AT + 2 * 3600, true).unwrap();
+        assert!(v.stale);
+        // ...and the 5-hour window ended meanwhile: "–", empty ring, never amber
+        assert_eq!(v.label(), "◔ 5h –  ◔ Wk 57%  ◔ Fable 15% ? 2h");
+        assert_eq!(rings(&v)[0], ("5h –".into(), 0.0, false));
+        let mut hot = std3(80.0, 57.0, 15.0);
+        hot.error = Some(StaleReason::Expired);
+        assert_eq!(rings(&bar_view(&hot, 3, 70, 90, AT + 2 * 3600, true).unwrap())[0], ("5h –".into(), 0.0, false));
+        // per-model off: 5h and Wk only
+        assert_eq!(bar_view(&std3(24.0, 57.0, 15.0), 3, 70, 90, AT, false).unwrap().label(), "◔ 5h 24%  ◔ Wk 57%");
+    }
+
+    #[test]
+    fn narrow_rings_drop_per_model_then_labels_then_turn_to_text() {
+        let u = std3(24.0, 57.0, 15.0);
+        // a made-up width: 16 per ring plus the text's letters
+        let width = |v: &BarView| match &v.shape {
+            Shape::Rings(r) => r.iter().map(|i| 16.0 + i.text.chars().count() as f32).sum::<f32>(),
+            _ => v.label().chars().count() as f32,
+        };
+        let fits = |room: f32| fit(&bar_view(&u, 3, 70, 90, AT, true).unwrap(), room, width).map(|v| v.label());
+        assert_eq!(fits(100.0).as_deref(), Some("◔ 5h 24%  ◔ Wk 57%  ◔ Fable 15%"));
+        assert_eq!(fits(60.0).as_deref(), Some("◔ 5h 24%  ◔ Wk 57%"), "per-model first");
+        assert_eq!(fits(40.0).as_deref(), Some("◔ 24%  ◔ 57%"), "then the labels");
+        assert_eq!(fits(31.0).as_deref(), Some("5h 24% · Wk 57%"), "then the text forms");
+        assert_eq!(fits(6.0).as_deref(), Some("5h 24%"));
+        assert_eq!(fits(3.0).as_deref(), Some("24%"));
+        assert_eq!(fits(2.0), None);
+    }
+
     // --------------------------------------------- U7: per-model limits in the bar
 
     #[test]
@@ -2399,12 +2557,12 @@ BODY|{"five_hour":null,"seven_day":null,"limits":[],"seven_day_breakdown":null}"
         };
         assert_eq!(names(bar_view(&u, 2, 70, 90, AT, true).unwrap()), ["5h", "Wk", "Fable"]);
         assert_eq!(names(bar_view(&u, 2, 70, 90, AT, false).unwrap()), ["5h", "Wk"]);
-        // ring and "only when close" are the same either way
-        for style in [3, 4] {
-            assert_eq!(bar_view(&u, style, 70, 90, AT, true), bar_view(&u, style, 70, 90, AT, false), "style {style}");
-        }
+        // rings follow the setting too; "only when close" is the same either way
+        assert_eq!(bar_view(&u, 3, 70, 90, AT, true).unwrap().label(), "◔ 5h 11%  ◔ Wk 53%  ◔ Fable 11%");
+        assert_eq!(bar_view(&u, 3, 70, 90, AT, false).unwrap().label(), "◔ 5h 11%  ◔ Wk 53%");
+        assert_eq!(bar_view(&u, 4, 70, 90, AT, true), bar_view(&u, 4, 70, 90, AT, false));
         let close = std3(11.0, 20.0, 75.0);
-        assert_eq!(bar_view(&close, 3, 70, 90, AT, true).unwrap().label(), "▲ Fable 75%");
+        assert_eq!(bar_view(&close, 3, 70, 90, AT, true).unwrap().label(), "◔ 5h 11%  ◔ Wk 20%  ◔ ▲ Fable 75%");
         assert_eq!(bar_view(&close, 1, 70, 90, AT, true).unwrap().label(), "▲ 5h 11% · Wk 20% · Fable 75%");
         // critical: the one loud chip, either way
         assert_eq!(bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT, true), bar_view(&std3(93.0, 41.0, 4.0), 1, 70, 90, AT, false));

@@ -513,6 +513,9 @@ const CHIP_PAD: f32 = 8.0;
 const MINI_BAR_W: f32 = 36.0;
 const MINI_BAR_H: f32 = 6.0;
 const RING_D: f32 = 16.0;
+/// Style c: between a ring and its text, and between one limit and the next.
+const RING_TEXT_GAP: f32 = 5.0;
+const RING_GAP: f32 = 10.0;
 
 // Colours from the design board. Blue and amber only, plus a symbol: no red / green.
 const U_TEXT: Color = Color::rgb(0xe6, 0xe8, 0xec);
@@ -559,7 +562,9 @@ fn chip_palette(light: bool) -> ChipPalette {
 /// (text colour, chip colour) for a state. Stale wins over the level.
 pub(crate) fn usage_colors(v: &crate::usage::BarView, light: bool) -> (Color, Color) {
     use crate::usage::Level;
-    match (v.stale, v.level, light) {
+    // the ring style marks each limit on its own: the chip stays the normal one
+    let level = if matches!(v.shape, crate::usage::Shape::Rings(_)) && v.level == Level::Close { Level::Normal } else { v.level };
+    match (v.stale, level, light) {
         (true, _, false) => (U_STALE_TEXT, U_STALE_CHIP),
         (true, _, true) => (L_STALE_TEXT, L_STALE_CHIP),
         (_, Level::Normal, false) => (U_TEXT, U_CHIP),
@@ -587,7 +592,10 @@ fn usage_width(g: &Gfx, v: &crate::usage::BarView) -> f32 {
     let tw = |s: &str| g.text_width(s, f);
     let inner = match &v.shape {
         Shape::Text => tw(&v.label()),
-        Shape::Ring(_) => RING_D + 6.0 + tw(&v.label()),
+        Shape::Rings(items) => {
+            let each: f32 = items.iter().map(|i| RING_D + RING_TEXT_GAP + tw(&i.text)).sum();
+            each + RING_GAP * (items.len().max(1) - 1) as f32 + tw(&v.suffix)
+        }
         Shape::Bars(bars) => {
             let each: f32 = bars.iter().map(|(name, ..)| tw(name) + 4.0 + MINI_BAR_W).sum();
             tw(&v.prefix) + each + 8.0 * (bars.len().max(1) - 1) as f32 + tw(&v.suffix)
@@ -609,13 +617,28 @@ fn draw_usage(g: &Gfx, v: &crate::usage::BarView, r: Rect, hot: bool, light: boo
     let inner = Rect::new(r.x + CHIP_PAD, r.y, (r.w - 2.0 * CHIP_PAD).max(0.0), r.h);
     g.clipped(inner, || match &v.shape {
         Shape::Text => g.text(&v.label(), inner, f, fg, Align::Left),
-        Shape::Ring(frac) => {
-            let (cx, cy) = (inner.x + RING_D / 2.0, inner.cy());
-            let ring = if v.stale { pal.stale_fill } else if v.level == crate::usage::Level::Normal { pal.fill } else { U_AMBER };
-            g.stroke_arc(cx, cy, 6.0, 1.0, 2.5, pal.ring_track);
-            g.stroke_arc(cx, cy, 6.0, *frac, 2.5, ring);
-            let tx = inner.x + RING_D + 6.0;
-            g.text(&v.label(), Rect::new(tx, inner.y, (inner.x + inner.w - tx).max(0.0), inner.h), f, fg, Align::Left);
+        Shape::Rings(items) => {
+            // each limit: its ring, then its text; amber where that limit is at warn or over
+            let warm_text = if light { L_AMBER_TEXT } else { U_AMBER };
+            let mut x = inner.x;
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    x += RING_GAP;
+                }
+                let (cx, cy) = (x + RING_D / 2.0, inner.cy());
+                let ring = if v.stale { pal.stale_fill } else if it.warm { U_AMBER } else { pal.fill };
+                g.stroke_arc(cx, cy, 6.0, 1.0, 2.5, pal.ring_track);
+                if it.frac > 0.0 {
+                    g.stroke_arc(cx, cy, 6.0, it.frac, 2.5, ring);
+                }
+                x += RING_D + RING_TEXT_GAP;
+                let w = g.text_width(&it.text, f);
+                let col = if it.warm && !v.stale { warm_text } else { fg };
+                g.text(&it.text, Rect::new(x, inner.y, w + 1.0, inner.h), f, col, Align::Left);
+                x += w;
+            }
+            let w = g.text_width(&v.suffix, f);
+            g.text(&v.suffix, Rect::new(x, inner.y, w + 1.0, inner.h), f, fg, Align::Left);
         }
         Shape::Bars(bars) => {
             // one run of text at `x`, moving `x` past it
