@@ -60,6 +60,14 @@ So the Tabs menu let Usage in. Once the row was over-full, the gaps stayed at th
 - The tab tests' made-up widths are replaced by the measured ones.
 - The old single-ring expectations are updated to the new rings.
 
+## Install (daily build)
+
+- Stopped Nock and backed up `%LOCALAPPDATA%\Programs\Nock\nock.exe` as `nock.exe.bak-u7` (1,458,688 bytes, the U7 build).
+- Copied the build from main (1,465,856 bytes, same hash as `target\release`) and started it on the real profile.
+- On start Nock added `usage_plan=Max 5x` to `config.ini`. Nothing else changed.
+- Live bar right after, on the ring style Yuval picked since U7: three rings, "5h 5%", "Wk 58%" and "Fable 16%", clear of CPU/RAM.
+- Rollback: stop Nock, run `Copy-Item $env:LOCALAPPDATA\Programs\Nock\nock.exe.bak-u7 $env:LOCALAPPDATA\Programs\Nock\nock.exe -Force`, then start Nock.
+
 ## Gate
 
 - `cargo build --release`: 0 warnings.
@@ -70,4 +78,3 @@ So the Tabs menu let Usage in. Once the row was over-full, the gaps stayed at th
 
 - The live tab row with all eleven tabs configured (Yuval's config hides four now; the renders and tests cover it).
 - A real move between monitors with different DPI: both of Yuval's displays are at 100%. The cache re-measures when the scale changes, and the widths are the same at every scale in the test.
-- The ring style live on Yuval's bar: he uses the text style, and I did not change it.
