@@ -29,3 +29,14 @@ Yuval carries prompts from PM to Engineer and reports back.
 8. Run `git status` before each commit. Never commit logs, recordings, `%APPDATA%\Nock` files, tokens or anything personal.
 9. If something fails twice for the same reason, stop and report.
 10. Finish with a report that stands on its own: changes and why, results, untested items, branch and PR link.
+
+## Models (Engineer, to save usage limits)
+
+The PM session plans and reviews on Opus. The Engineer types.
+
+- Run Claude Code on `opusplan` (set as `"model"` in your user settings). It runs Sonnet by default and Opus only in plan mode.
+- A PM brief is already the plan. Build it in normal mode on Sonnet. Do not enter plan mode for it.
+- Enter plan mode (Shift+Tab) only when the brief says "plan first", or when a design choice is left to you and touches more than a few files.
+- File search runs on Haiku through the user-level `Explore` subagent. Do not override it.
+- Leave `/advisor` off. Each consultation re-reads the whole conversation without the cache and costs more than it saves on Sonnet.
+- If a task fails twice on Sonnet for the same reason, stop and report rather than switching models yourself.
