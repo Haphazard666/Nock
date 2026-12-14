@@ -1536,7 +1536,8 @@ mod tests {
     fn org_recovery_never_touches_the_clipboard_or_the_plain_key() {
         let src = include_str!("usage.rs");
         let start = src.find("pub fn recheck_stored_key").unwrap();
-        let end = start + src[start..].find("\n}\n").unwrap();
+        // the function ends at the first `}` in column 0 (works with \n and \r\n checkouts)
+        let end = start + src[start..].find("\n}").unwrap();
         let body = &src[start..end];
         for banned in ["clipboard", "unprotect", "parse_session_key", "trace("] {
             assert!(!body.contains(banned), "recheck_stored_key uses {banned}");
