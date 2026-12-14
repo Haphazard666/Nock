@@ -1,6 +1,6 @@
 # U9b results: quiet restarts and green CI
 
-**Summary: the extension keeps the hash of the last key it sent in `chrome.storage.local`, so a browser restart with the same key sends nothing and Nock shows no "Session key saved" note. *Send now* still forces a send. The release tests compile and pass: 189 passed, 14 ignored, the same as in debug. One test failed only in release and was a real test bug, now fixed (below). The Linux build compiles again. The one break was in `store.rs`, not in keyhost or app code as the brief guessed. It is fixed by moving two pure helpers, not by gating them. Every `upload-artifact` step keeps its files for 3 days. CI on this PR: see "CI runs" below.**
+**Summary: the extension keeps the hash of the last key it sent in `chrome.storage.local`, so a browser restart with the same key sends nothing and Nock shows no "Session key saved" note. *Send now* still forces a send. The release tests compile and pass: 189 passed, 14 ignored, the same as in debug. One test failed only in release and was a real test bug, now fixed (below). The Linux build compiles again. The one break was in `store.rs`, not in keyhost or app code as the brief guessed. It is fixed by moving two pure helpers, not by gating them. Every `upload-artifact` step keeps its files for 3 days. CI on this PR is green: [run #11](https://github.com/Haphazard666/Nock/actions/runs/49295459725).**
 
 Branch `eng/U9b-quiet-ci` from `main` at `2748afb` (PR #7 and #8 merged).
 
@@ -59,7 +59,19 @@ Branch `eng/U9b-quiet-ci` from `main` at `2748afb` (PR #7 and #8 merged).
 
 ## CI runs
 
-See the PR's checks. Links added below after the runs finished.
+| Run | Commit | build (Windows) | linux | Notes |
+|---|---|---|---|---|
+| [CI #11](https://github.com/Haphazard666/Nock/actions/runs/49295459725) | `d650f26` | ✅ 2m 21s | ✅ 4m 27s | **Green.** Artifacts: nock-windows 2.77 MB, nock-linux 3.44 MB, kept 3 days |
+| [CI #10](https://github.com/Haphazard666/Nock/actions/runs/49294275325) | `6c77a36` | ✅ 3m 30s | ❌ | First push. Windows already green. Linux compiled but `tab_config_defaults_round_trip_and_radio_sync` failed (raw org on Linux, see above) |
+
+The last green run on main before this was none: runs #1 to #9 all failed.
+
+**Cost per CI run (from #11):**
+- Billed minutes, rounded up per job: Windows 3 × 2 + Linux 5 ≈ **11 minutes**, about 180 runs a month inside the 2,000-minute allowance.
+- Storage: **about 6.2 MB**, gone after 3 days.
+- Docs-only commits (like the one adding these links) don't run CI.
+
+Both jobs show a GitHub notice that `actions/checkout@v4` and `upload-artifact@v4` target Node 20 and are forced onto Node 24. It's a warning only, not part of this task.
 
 ## Untested
 
