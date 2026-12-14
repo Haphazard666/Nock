@@ -402,10 +402,6 @@ pub fn remember_plan(f: &mut Fetched, stored: &mut String) -> bool {
     }
 }
 
-/// A plan name as config may hold it: one short line.
-pub fn clean_plan(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string()
-}
 
 /// Turn the script's output into a result. `now` becomes the snapshot's `fetched_at`.
 /// When the session key was tried, its answer wins if it is good; otherwise the token's
@@ -558,13 +554,8 @@ pub fn check_pending_key(hwnd: isize) -> bool {
     true
 }
 
-/// An organization id as it may be used in a URL and config: a UUID, lowercased.
-pub fn clean_org(s: &str) -> Option<String> {
-    let s = s.trim().to_ascii_lowercase();
-    let ok = s.len() == 36
-        && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() });
-    ok.then_some(s)
-}
+// The config cleaners live in store.rs, which builds on every platform.
+pub use crate::store::{clean_org, clean_plan};
 
 /// The organization to read usage for, from claude.ai's organization list (the same choice
 /// as the reference widget, without its extra bootstrap call): the ones with the `chat`

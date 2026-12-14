@@ -1,6 +1,6 @@
 # U9b results: quiet restarts and green CI
 
-**Summary: the extension keeps the hash of the last key it sent in `chrome.storage.local`, so a browser restart with the same key sends nothing and Nock shows no "Session key saved" note. *Send now* still forces a send. The release tests compile and pass: 189 passed, 14 ignored, the same as in debug. One test failed only in release and was a real test bug, now fixed (below). The Linux build compiles again. The one break was in `store.rs`, not in keyhost or app code as the brief guessed. Every `upload-artifact` step keeps its files for 3 days. CI on this PR: see "CI runs" below.**
+**Summary: the extension keeps the hash of the last key it sent in `chrome.storage.local`, so a browser restart with the same key sends nothing and Nock shows no "Session key saved" note. *Send now* still forces a send. The release tests compile and pass: 189 passed, 14 ignored, the same as in debug. One test failed only in release and was a real test bug, now fixed (below). The Linux build compiles again. The one break was in `store.rs`, not in keyhost or app code as the brief guessed. It is fixed by moving two pure helpers, not by gating them. Every `upload-artifact` step keeps its files for 3 days. CI on this PR: see "CI runs" below.**
 
 Branch `eng/U9b-quiet-ci` from `main` at `2748afb` (PR #7 and #8 merged).
 
@@ -31,9 +31,10 @@ Branch `eng/U9b-quiet-ci` from `main` at `2748afb` (PR #7 and #8 merged).
 - No test was dropped, skipped or marked `#[ignore]`. The 14 ignored tests are the same 14 as on main (live and screen checks).
 
 **`linux`**
-- `cargo check --target x86_64-unknown-linux-gnu --all-targets` on main gives exactly two errors. Both are in `src/store.rs:383-384` (`apply_setting`), which calls `crate::usage::clean_org` and `clean_plan`, and `usage` is `#[cfg(windows)]`.
+- `cargo check --target x86_64-unknown-linux-gnu --all-targets` on main gives exactly two errors. Both are in `src/store.rs` (`apply_setting`), which calls `crate::usage::clean_org` and `clean_plan`, and `usage` is `#[cfg(windows)]`.
 - `keyhost` and `app` were already Windows-only modules.
-- Fix: the two match arms are `#[cfg(windows)]`. On other systems, `usage_org` and `usage_plan` are kept as written (trimmed), so a config round-trip doesn't lose them.
+- First try (CI run 10): gate the two match arms and keep the values unchecked on Linux. CI's Linux tests caught that this was wrong: `store::tab_config_tests::tab_config_defaults_round_trip_and_radio_sync` expects the org lowercased on every platform.
+- Fix: `clean_org` and `clean_plan` are pure string checks, so they moved into `store.rs`, which builds everywhere. `usage` re-exports them (`pub use crate::store::{clean_org, clean_plan}`), so every caller and test is unchanged, and config cleans the same way on Windows and Linux. No `cfg` gate was needed.
 
 ### 3. Actions limits (`.github/workflows/ci.yml`, `release.yml`)
 
