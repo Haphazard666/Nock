@@ -200,6 +200,10 @@ pub fn parse_usage_style(v: &str) -> u8 {
     }
 }
 
+/// The default settings as text. Only tests read it: a missing config.ini is written by
+/// `save_config` from `cfg_defaults()` (plus any add-on keys in addons.ini), and a test
+/// checks that gives the same settings as this text.
+#[cfg(test)]
 const DEFAULT_CONFIG: &str = "\
 # Nock settings (1 = on, 0 = off)
 hover_expand=0
@@ -323,79 +327,99 @@ fn cfg_defaults() -> Config {
     }
 }
 
+/// The fork's own settings (the add-ons). `save_config` also copies them to `addons.ini`,
+/// because a build without the add-ons (an upstream installer, T9) rewrites `config.ini`
+/// with only its own keys; `load_config` then takes the missing ones back from the copy.
+pub const ADDON_KEYS: [&str; 8] = ["radio", "usage_style", "usage_warn", "usage_crit", "usage_bar_models", "usage_org", "usage_plan", "tabs_hidden"];
+
+/// `key=value` on a settings line (comments and other lines give None).
+fn setting(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    line.split_once('=').map(|(k, v)| (k.trim(), v))
+}
+
+/// Does the settings text have a line for `key`?
+fn has_key(text: &str, key: &str) -> bool {
+    text.lines().any(|l| setting(l).is_some_and(|(k, _)| k == key))
+}
+
+/// Set one setting from its `config.ini` line.
+fn apply_setting(cfg: &mut Config, k: &str, v: &str) {
+    let on = matches!(v.trim(), "1" | "true" | "yes" | "on");
+    match k {
+        "hover_expand" => cfg.hover_expand = on,
+        "eq_animation" => cfg.eq_animation = on,
+        "clock_24h" => cfg.clock_24h = on,
+        "reserve_space" => cfg.reserve_space = on,
+        "top_bar" => cfg.top_bar = on,
+        "scenes" => cfg.scenes = on,
+        "stats" => cfg.stats = on,
+        "auto_break" => cfg.auto_break = on,
+        "start_menu" => cfg.start_menu = on,
+        "fs_hide" => cfg.fs_hide = on,
+        "auto_hide" => cfg.auto_hide = on,
+        "smart_hide" => cfg.smart_hide = on,
+        "auto_close" => cfg.auto_close = on,
+        "smart" => cfg.smart = on,
+        "smart_sound" => cfg.smart_sound = on,
+        "idle_glance" => cfg.idle_glance = v.trim().parse::<u8>().unwrap_or(0).min(4),
+        "idle_focus_bar" => cfg.idle_focus_bar = on,
+        "idle_meeting_hours" => cfg.idle_meeting_hours = v.trim().parse::<u8>().unwrap_or(3).clamp(1, 12),
+        "day_line" => cfg.day_line = on,
+        "day_start" => cfg.day_start = v.trim().parse::<u8>().unwrap_or(9).min(24),
+        "day_end" => cfg.day_end = v.trim().parse::<u8>().unwrap_or(18).min(24),
+        "idle_cycle" => cfg.idle_cycle = on,
+        "state_dot" => cfg.state_dot = on,
+        "peek" => cfg.peek = on,
+        "radio" => cfg.radio = on,
+        "usage_style" => cfg.usage_style = parse_usage_style(v),
+        "usage_warn" => cfg.usage_warn = v.trim().parse::<u8>().unwrap_or(70).min(100),
+        "usage_crit" => cfg.usage_crit = v.trim().parse::<u8>().unwrap_or(90).min(100),
+        "tabs_hidden" => cfg.tabs_hidden = parse_tabs_hidden(v),
+        "usage_bar_models" => cfg.usage_bar_models = on,
+        "usage_org" => cfg.usage_org = crate::usage::clean_org(v).unwrap_or_default(),
+        "usage_plan" => cfg.usage_plan = crate::usage::clean_plan(v),
+        "calendar_url" => cfg.calendar_url = v.trim().to_string(),
+        "eye_min" => cfg.eye_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
+        "hotkeys" => cfg.hotkeys = v.trim().parse::<u8>().unwrap_or(1).min(2),
+        "clock_style" => cfg.clock_style = v.trim().parse::<u8>().unwrap_or(0).min(3),
+        "water_min" => cfg.water_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
+        "scene_min" => cfg.scene_min = v.trim().parse::<u8>().unwrap_or(5).clamp(1, 60),
+        "monitor" => cfg.monitor = v.trim().parse::<u8>().unwrap_or(0).min(16),
+        "buddy" => cfg.buddy = match v.trim().parse::<u8>() {
+            // retired blob, bunny and hero fall back to the robot
+            Ok(1 | 3 | 4) => 5,
+            Ok(b) if b <= 8 => b,
+            _ => 5,
+        },
+        _ => {}
+    }
+}
+
 pub fn load_config() -> Config {
     let path = data_dir().join("config.ini");
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = fs::write(&path, DEFAULT_CONFIG);
-            DEFAULT_CONFIG.to_string()
-        }
-    };
+    // no file yet: every key is missing, so the whole file is written below
+    let text = fs::read_to_string(&path).unwrap_or_default();
     let mut cfg = cfg_defaults();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let on = matches!(v.trim(), "1" | "true" | "yes" | "on");
-            match k.trim() {
-                "hover_expand" => cfg.hover_expand = on,
-                "eq_animation" => cfg.eq_animation = on,
-                "clock_24h" => cfg.clock_24h = on,
-                "reserve_space" => cfg.reserve_space = on,
-                "top_bar" => cfg.top_bar = on,
-                "scenes" => cfg.scenes = on,
-                "stats" => cfg.stats = on,
-                "auto_break" => cfg.auto_break = on,
-                "start_menu" => cfg.start_menu = on,
-                "fs_hide" => cfg.fs_hide = on,
-                "auto_hide" => cfg.auto_hide = on,
-                "smart_hide" => cfg.smart_hide = on,
-                "auto_close" => cfg.auto_close = on,
-                "smart" => cfg.smart = on,
-                "smart_sound" => cfg.smart_sound = on,
-                "idle_glance" => cfg.idle_glance = v.trim().parse::<u8>().unwrap_or(0).min(4),
-                "idle_focus_bar" => cfg.idle_focus_bar = on,
-                "idle_meeting_hours" => cfg.idle_meeting_hours = v.trim().parse::<u8>().unwrap_or(3).clamp(1, 12),
-                "day_line" => cfg.day_line = on,
-                "day_start" => cfg.day_start = v.trim().parse::<u8>().unwrap_or(9).min(24),
-                "day_end" => cfg.day_end = v.trim().parse::<u8>().unwrap_or(18).min(24),
-                "idle_cycle" => cfg.idle_cycle = on,
-                "state_dot" => cfg.state_dot = on,
-                "peek" => cfg.peek = on,
-                "radio" => cfg.radio = on,
-                "usage_style" => cfg.usage_style = parse_usage_style(v),
-                "usage_warn" => cfg.usage_warn = v.trim().parse::<u8>().unwrap_or(70).min(100),
-                "usage_crit" => cfg.usage_crit = v.trim().parse::<u8>().unwrap_or(90).min(100),
-                "tabs_hidden" => cfg.tabs_hidden = parse_tabs_hidden(v),
-                "usage_bar_models" => cfg.usage_bar_models = on,
-                "usage_org" => cfg.usage_org = crate::usage::clean_org(v).unwrap_or_default(),
-                "usage_plan" => cfg.usage_plan = crate::usage::clean_plan(v),
-                "calendar_url" => cfg.calendar_url = v.trim().to_string(),
-                "eye_min" => cfg.eye_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
-                "hotkeys" => cfg.hotkeys = v.trim().parse::<u8>().unwrap_or(1).min(2),
-                "clock_style" => cfg.clock_style = v.trim().parse::<u8>().unwrap_or(0).min(3),
-                "water_min" => cfg.water_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
-                "scene_min" => cfg.scene_min = v.trim().parse::<u8>().unwrap_or(5).clamp(1, 60),
-                "monitor" => cfg.monitor = v.trim().parse::<u8>().unwrap_or(0).min(16),
-                "buddy" => cfg.buddy = match v.trim().parse::<u8>() {
-                    // retired blob, bunny and hero fall back to the robot
-                    Ok(1 | 3 | 4) => 5,
-                    Ok(b) if b <= 8 => b,
-                    _ => 5,
-                },
-                _ => {}
-            }
+    for (k, v) in text.lines().filter_map(setting) {
+        apply_setting(&mut cfg, k, v);
+    }
+    // add-on keys that config.ini lost come back from addons.ini; a key config.ini has wins
+    let addons = fs::read_to_string(data_dir().join("addons.ini")).ok();
+    for (k, v) in addons.as_deref().unwrap_or("").lines().filter_map(setting) {
+        if ADDON_KEYS.contains(&k) && !has_key(&text, k) {
+            apply_setting(&mut cfg, k, v);
         }
     }
     sync_radio_tab(&mut cfg);
     // A config file from an older version lacks the newer settings: write the
     // file back with every setting present (keeping the user's values).
     let keys = ["hover_expand", "eq_animation", "clock_24h", "reserve_space", "top_bar", "buddy", "scenes", "scene_min", "stats", "clock_style", "water_min", "auto_break", "eye_min", "start_menu", "fs_hide", "auto_hide", "smart_hide", "auto_close", "smart", "calendar_url", "smart_sound", "monitor", "idle_glance", "idle_focus_bar", "idle_meeting_hours", "day_line", "day_start", "day_end", "idle_cycle", "state_dot", "peek", "hotkeys", "radio", "usage_style", "usage_warn", "usage_crit", "usage_bar_models", "usage_org", "usage_plan", "tabs_hidden"];
-    let present = |k: &str| text.lines().any(|l| l.trim().split_once('=').map(|(a, _)| a.trim() == k).unwrap_or(false));
-    if keys.iter().any(|k| !present(k)) {
+    let addons_stale = addons.as_deref().is_none_or(|a| ADDON_KEYS.iter().any(|k| !has_key(a, k)));
+    if keys.iter().any(|k| !has_key(&text, k)) || addons_stale {
         save_config(&cfg);
     }
     cfg
@@ -447,6 +471,22 @@ pub fn save_config(c: &Config) {
         c.tabs_hidden.join(",")
     );
     let _ = fs::write(data_dir().join("config.ini"), text);
+    let _ = fs::write(data_dir().join("addons.ini"), addons_text(c));
+}
+
+/// `addons.ini`: only the add-on keys, the same values as in `config.ini`.
+fn addons_text(c: &Config) -> String {
+    format!(
+        "# Nock add-ons: a copy of the add-on settings in config.ini. If another Nock build rewrites\n# config.ini without them, the add-ons build takes them back from here. Edit config.ini, not this file.\nradio={}\nusage_style={}\nusage_warn={}\nusage_crit={}\nusage_bar_models={}\nusage_org={}\nusage_plan={}\ntabs_hidden={}\n",
+        if c.radio { 1 } else { 0 },
+        usage_style_name(c.usage_style),
+        c.usage_warn,
+        c.usage_crit,
+        if c.usage_bar_models { 1 } else { 0 },
+        c.usage_org,
+        c.usage_plan,
+        c.tabs_hidden.join(",")
+    )
 }
 
 // -------------------------------------------------------------------- apps
@@ -1123,7 +1163,64 @@ mod tab_config_tests {
         c.usage_plan = "Max 5x".into();
         save_config(&c);
         assert_eq!(load_config().usage_plan, "Max 5x");
+        // T9: add-on settings survive a build that rewrites config.ini without them
+        let addons = data_dir().join("addons.ini");
+        let mut c = cfg_from(DEFAULT_CONFIG);
+        c.usage_style = 3;
+        c.usage_warn = 60;
+        c.usage_org = "aaaaaaaa-0000-4000-8000-000000000002".into();
+        c.usage_plan = "Max 20x".into();
+        c.tabs_hidden = vec!["radio".into(), "games".into()];
+        sync_radio_tab(&mut c);
+        save_config(&c);
+        let a = fs::read_to_string(&addons).unwrap();
+        for k in ADDON_KEYS {
+            assert!(has_key(&a, k), "addons.ini lacks {k}: {a}");
+        }
+        assert!(!has_key(&a, "buddy") && !has_key(&a, "hotkeys"), "addons.ini holds only the add-on keys: {a}");
+        // an upstream-format config.ini (no add-on keys) plus addons.ini gives the add-on values
+        let upstream: String = DEFAULT_CONFIG.lines().filter(|l| setting(l).is_none_or(|(k, _)| !ADDON_KEYS.contains(&k))).map(|l| format!("{l}\n")).collect();
+        assert!(ADDON_KEYS.iter().all(|k| !has_key(&upstream, k)));
+        let back = cfg_from(&upstream);
+        assert_eq!((back.usage_style, back.usage_warn, back.usage_crit), (3, 60, 90));
+        assert_eq!(back.usage_org, "aaaaaaaa-0000-4000-8000-000000000002");
+        assert_eq!(back.usage_plan, "Max 20x");
+        assert_eq!(back.tabs_hidden, ["radio", "games"]);
+        assert!(!back.radio);
+        // ... and they are written back to config.ini (and stay in addons.ini)
+        let text = fs::read_to_string(data_dir().join("config.ini")).unwrap();
+        for k in ADDON_KEYS {
+            assert!(has_key(&text, k), "config.ini lacks {k} after the fix-up");
+        }
+        assert!(text.lines().any(|l| l == "usage_org=aaaaaaaa-0000-4000-8000-000000000002"));
+        assert!(fs::read_to_string(&addons).unwrap().lines().any(|l| l == "usage_style=c"));
+        // addons.ini never overrides a key config.ini has
+        let mixed = format!("{upstream}usage_style=off\nusage_org=\n");
+        let m = cfg_from(&mixed);
+        assert_eq!((m.usage_style, m.usage_org.as_str()), (0, ""));
+        assert_eq!(m.usage_warn, 60, "a missing key still comes from addons.ini");
+        // no addons.ini: the defaults, and addons.ini is written
+        fs::remove_file(&addons).unwrap();
+        let d2 = cfg_from(&upstream);
+        let def = cfg_defaults();
+        assert_eq!((d2.usage_style, d2.usage_warn, d2.usage_crit, d2.usage_bar_models), (def.usage_style, def.usage_warn, def.usage_crit, def.usage_bar_models));
+        assert_eq!((d2.usage_org.as_str(), d2.usage_plan.as_str()), ("", ""));
+        assert_eq!(d2.tabs_hidden, ["usage"]);
+        assert!(d2.radio);
+        assert!(addons.exists());
+        // no config.ini at all: written from the defaults, the same settings as DEFAULT_CONFIG
+        fs::remove_file(&addons).unwrap();
+        fs::remove_file(data_dir().join("config.ini")).unwrap();
+        let _ = load_config();
+        let written = fs::read_to_string(data_dir().join("config.ini")).unwrap();
+        let pairs = |t: &str| {
+            let mut v: Vec<String> = t.lines().filter(|l| setting(l).is_some()).map(|l| l.trim().to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(pairs(&written), pairs(DEFAULT_CONFIG));
         // leave the default behind for any other test
         fs::write(data_dir().join("config.ini"), DEFAULT_CONFIG).unwrap();
+        let _ = fs::remove_file(&addons);
     }
 }

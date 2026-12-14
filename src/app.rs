@@ -201,6 +201,13 @@ const MEDIA_PAUSE_GRACE_MS: u32 = 5000;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
+/// Does the idle pill keep showing the track? Playing: yes. Paused: for
+/// `MEDIA_PAUSE_GRACE_MS` (upstream 0.13.1, then the clock returns), except Nock's own
+/// paused radio, which stays so the pill's play button can resume it (T9).
+pub fn pill_keeps_track(has_track: bool, playing: bool, paused_ms: Option<u128>, radio_paused: bool) -> bool {
+    has_track && (playing || radio_paused || paused_ms.is_none_or(|ms| ms < MEDIA_PAUSE_GRACE_MS as u128))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Media,
@@ -743,6 +750,10 @@ pub struct App {
     /// The clipboard's sequence number when a session key was read from it: cleared after
     /// the key is saved only if nothing was copied since.
     pub key_clip_seq: Option<u32>,
+    /// T9: the start-up re-check of the stored key ran (once per run); true while its
+    /// answer is out, so [`Self::on_usage_key`] treats it as a quiet recovery.
+    org_recheck_done: bool,
+    org_rechecking: bool,
     /// [`Self::tab_px`]'s cache: (scale it was measured at, widths).
     tab_px_cache: std::cell::Cell<(f32, crate::ui::TabPx)>,
     pub seek_frac: Option<f32>,
@@ -954,6 +965,8 @@ impl App {
             usage: Default::default(),
             usage_click: None,
             key_clip_seq: None,
+            org_recheck_done: false,
+            org_rechecking: false,
             tab_px_cache: std::cell::Cell::new((0.0, [0.0; 11])),
             cpu_prev: (0, 0),
             seek_frac: None,
@@ -1113,10 +1126,12 @@ impl App {
         self.update_reserve();
     }
 
-    /// A track worth showing on the idle pill: playing, or paused only a moment ago.
+    /// A track worth showing on the idle pill: playing, or paused only a moment ago
+    /// (upstream 0.13.1), or Nock's own radio paused (radio spec criterion 15: the pill's
+    /// play button resumes it, so it must stay). See [`pill_keeps_track`].
     pub fn has_media(&self) -> bool {
-        self.mstate.has_track()
-            && (self.mstate.playing || self.media_paused_at.is_none_or(|t| t.elapsed().as_millis() < MEDIA_PAUSE_GRACE_MS as u128))
+        let radio_paused = self.rad.player.is_some() && self.rad.status == RStatus::Paused && self.mstate.is_live();
+        pill_keeps_track(self.mstate.has_track(), self.mstate.playing, self.media_paused_at.map(|t| t.elapsed().as_millis()), radio_paused)
     }
     pub fn timer_running(&self) -> bool {
         self.timer_start.is_some()
@@ -1967,6 +1982,7 @@ impl App {
         if self.cfg.usage_style != 0 {
             self.set_timer(T_USAGE, crate::usage::POLL_MS);
             self.usage_refresh();
+            self.recover_usage_org();
         } else {
             self.kill_timer(T_USAGE);
         }
@@ -2081,10 +2097,45 @@ impl App {
         self.pill_alert(title, 6);
     }
 
+    /// T9: `usage_org` is empty but a key is stored (a build without the add-ons dropped the
+    /// key from config.ini): check the stored key once to pick the organization again.
+    fn recover_usage_org(&mut self) {
+        if self.org_recheck_done || !crate::usage::needs_org_recovery(&self.cfg.usage_org, crate::usage::has_key()) {
+            return;
+        }
+        self.org_recheck_done = true;
+        if crate::usage::recheck_stored_key(self.hwnd.0 as isize) {
+            self.org_rechecking = true;
+            crate::usage::trace("session key: checking the stored key for the organization");
+        }
+    }
+
     /// A session key check finished (`WM_USAGE_KEY`).
     pub fn on_usage_key(&mut self) {
         use crate::usage::KeyCheck;
         let Some(v) = crate::usage::finish_key_check() else { return };
+        if std::mem::take(&mut self.org_rechecking) {
+            // the start-up re-check: no clipboard, no notification
+            match v {
+                KeyCheck::Accepted(org) => {
+                    self.cfg.usage_org = org;
+                    store::save_config(&self.cfg);
+                    crate::usage::trace("session key saved");
+                    self.usage.key_error = None;
+                    self.usage.backoff_until = 0;
+                    if self.cfg.usage_style != 0 {
+                        self.usage_refresh();
+                    }
+                }
+                KeyCheck::Refused => {
+                    crate::usage::trace("session key: not accepted");
+                    self.usage.key_error = Some(crate::usage::StaleReason::Rejected);
+                    self.render_bar();
+                }
+                KeyCheck::Failed(why) => crate::usage::trace(&format!("session key: not checked ({why})")),
+            }
+            return;
+        }
         let seq = self.key_clip_seq.take();
         match v {
             KeyCheck::Accepted(org) => {
@@ -2221,7 +2272,9 @@ impl App {
         !self.expanded
             && !self.alerting()
             && !(self.call_since.is_some() && !self.timer_running())
-            && self.mstate.has_track()
+            // has_media, as ui::draw_collapsed: once a paused video has left the pill (upstream
+            // 0.13.1) the clock shows and there is no hidden play button (T9)
+            && self.has_media()
     }
 
     /// Is the cursor (window coordinates, logical px) on the pill's play/pause button?
@@ -4996,6 +5049,8 @@ mod radio_tests {
             ("favorites auto-scroll", T_FSCROLL),
             ("usage", T_USAGE),
             ("usage refresh", T_UREFRESH),
+            // upstream 0.13.1 gave it 24, the radio connect timer's id (T9 moved it to 30)
+            ("media pause", T_MPAUSE),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {
@@ -5009,21 +5064,15 @@ mod radio_tests {
 mod smart_tests {
     use super::*;
 
-    /// Every timer on the notch window needs its own id: upstream 0.13.1 added
-    /// T_MPAUSE = 24, which the fork's T_RADIO already used (T9).
+    /// T9: upstream returns the idle pill to the clock 5 s after media pauses; Nock's own
+    /// paused radio stays on the pill (radio spec criterion 15).
     #[test]
-    fn timer_ids_are_unique() {
-        let ids = [
-            T_ANIM, T_SEC, T_MIN, T_LEAVE, T_HOVER, T_PASTE, crate::pop::T_POPLEAVE, T_EDGE, T_PEEK, T_FSCHK,
-            crate::pop::T_LINK, crate::pop::T_TIP, crate::pop::T_LINKMSG, crate::buddy::T_BUDDY, crate::buddy::T_BWAKE,
-            crate::scene::T_SCENE, crate::scene::T_SCENEANIM, T_STATS, T_GAME, T_WATER, T_EYES, T_DOTS, T_BPEEK,
-            T_RADIO, T_RSTALL, T_RNET, T_FSCROLL, T_USAGE, T_UREFRESH, T_MPAUSE,
-        ];
-        let mut seen = std::collections::HashSet::new();
-        for id in ids {
-            assert!(seen.insert(id), "timer id {id} is used twice");
-        }
-        assert_eq!(T_MPAUSE, 30);
+    fn paused_media_leaves_the_pill_but_paused_radio_stays() {
+        assert!(pill_keeps_track(true, true, None, false), "playing");
+        assert!(pill_keeps_track(true, false, Some(4_000), false), "paused a moment ago");
+        assert!(!pill_keeps_track(true, false, Some(5_000), false), "a paused video: the clock returns after 5 s");
+        assert!(pill_keeps_track(true, false, Some(60_000), true), "a paused station stays");
+        assert!(!pill_keeps_track(false, false, None, true), "no track: nothing to keep");
     }
 
     #[test]

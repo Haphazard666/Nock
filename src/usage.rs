@@ -612,6 +612,30 @@ pub fn check_key(hwnd: isize, key: String) -> bool {
         KEY_BUSY.store(false, Ordering::SeqCst);
         return false;
     }
+    run_key_check(hwnd, pending);
+    true
+}
+
+/// T9: check the key already in `session.bin` again, to pick the organization when
+/// `usage_org` was lost (a build without the add-ons rewrote config.ini). The encrypted
+/// file is copied to `session.new.bin` as is: no clipboard, and the key is never decrypted
+/// in Nock. Same check, same `WM_USAGE_KEY` and [`finish_key_check`] as a pasted key; a
+/// refused key leaves `session.bin` alone. False when there is no key or a check is running.
+pub fn recheck_stored_key(hwnd: isize) -> bool {
+    if !has_key() || KEY_BUSY.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let pending = pending_path();
+    if std::fs::copy(key_path(), &pending).is_err() {
+        KEY_BUSY.store(false, Ordering::SeqCst);
+        return false;
+    }
+    run_key_check(hwnd, pending);
+    true
+}
+
+/// The check itself, on a short-lived thread (KEY_BUSY is already set).
+fn run_key_check(hwnd: isize, pending: std::path::PathBuf) {
     std::thread::spawn(move || {
         let s = format!("{}K 'https://claude.ai/api/organizations' '' {}\n", script_head(), ps_quote(&pending.to_string_lossy()));
         let out = crate::sys::powershell(&s).unwrap_or_default();
@@ -619,7 +643,11 @@ pub fn check_key(hwnd: isize, key: String) -> bool {
         KEY_BUSY.store(false, Ordering::SeqCst);
         post(hwnd, WM_USAGE_KEY);
     });
-    true
+}
+
+/// T9: should start-up check the stored key again to pick the organization?
+pub fn needs_org_recovery(org: &str, has_key: bool) -> bool {
+    has_key && clean_org(org).is_none()
 }
 
 /// Take the check's verdict in: an accepted key's file becomes `session.bin`, any other
@@ -1493,6 +1521,27 @@ pub fn fixture(name: &str, now: i64) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T9: start-up re-checks the stored key only when the organization is missing.
+    #[test]
+    fn org_recovery_only_when_the_org_is_lost() {
+        assert!(needs_org_recovery("", true));
+        assert!(needs_org_recovery("not-a-uuid", true));
+        assert!(!needs_org_recovery("", false), "no session.bin: nothing to check");
+        assert!(!needs_org_recovery("aaaaaaaa-0000-4000-8000-000000000001", true));
+    }
+
+    /// T9: the re-check works from the encrypted file only: no clipboard, no decryption in Nock.
+    #[test]
+    fn org_recovery_never_touches_the_clipboard_or_the_plain_key() {
+        let src = include_str!("usage.rs");
+        let start = src.find("pub fn recheck_stored_key").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        for banned in ["clipboard", "unprotect", "parse_session_key", "trace("] {
+            assert!(!body.contains(banned), "recheck_stored_key uses {banned}");
+        }
+    }
 
     /// A real response recorded on 2026-11-30 (no org or account ids in it).
     const RECORDED: &str = include_str!("testdata/usage_response.json");

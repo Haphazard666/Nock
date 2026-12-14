@@ -1811,7 +1811,20 @@ mod start_menu_tests {
 // ------------------------------------------------------------------ updates ----
 
 pub const WM_UPDATE: u32 = 0x8000 + 10; // WM_APP + 10
+/// Upstream. The check only tells you a new upstream version is out; the add-ons build
+/// is updated by merging it, never by installing upstream's build over it (T9).
 const REPO: &str = "Akhilesh-Varute/Nock";
+
+/// Which build runs: the tray tooltip and the update messages say this.
+pub const BUILD_NAME: &str = concat!("Nock ", env!("CARGO_PKG_VERSION"), " + add-ons");
+
+/// What *Check for upstream updates* says when upstream has a newer version.
+pub fn upstream_newer_text(latest: &str) -> String {
+    format!(
+        "Nock {} is out upstream. This is your add-ons build, so it won't replace itself. Ask the Engineer to merge it.\n\nYou have {BUILD_NAME}.\n\nOpen upstream's release page?",
+        latest.trim_start_matches('v')
+    )
+}
 
 /// Newest release tag found by `check_update` (e.g. "v0.9.1").
 pub static LATEST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -1846,79 +1859,36 @@ pub fn check_update(hwnd: isize) {
     });
 }
 
-/// Whether this exe is the one the installer put in place (so the installer can replace it).
-pub fn installed_by_setup() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    // the installer's uninstaller sits beside an installed copy, whatever spelling the path has
-    exe.parent().is_some_and(|d| d.join("unins000.exe").exists())
-        || std::env::var("LOCALAPPDATA").is_ok_and(|l| is_install_path(&exe.to_string_lossy(), &l))
-}
-
-/// Is `exe` inside `<local app data>\Programs\Nock`? Ignores letter case, slash style and a `\\?\` prefix.
-fn is_install_path(exe: &str, local: &str) -> bool {
-    let norm = |s: &str| s.trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
-    let dir = format!("{}\\programs\\nock\\", norm(local).trim_end_matches('\\'));
-    norm(exe).starts_with(&dir)
-}
-
-/// Download the installer for `tag`, run it silently (it stops this Nock and replaces the
-/// exe), then start Nock again. Runs in a detached PowerShell so it outlives this process.
-pub fn install_update(tag: &str) {
-    let tag = tag.to_string();
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''");
-    std::thread::spawn(move || {
-        let ver = tag.trim_start_matches('v');
-        let cmd = format!(
-            "$ErrorActionPreference='Stop'; try {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $f = Join-Path $env:TEMP 'NockSetup-update.exe'; \
-             Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/{REPO}/releases/download/{tag}/NockSetup-{ver}.exe' -OutFile $f; \
-             Start-Process -FilePath $f -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait }} catch {{}}; \
-             Start-Process -FilePath '{exe}'"
-        );
-        let _ = powershell(&cmd);
-    });
-}
-
-/// Update a copy that was not installed by the installer (the portable exe): download
-/// `Nock-portable-<ver>.exe`, and only once that worked stop this Nock, put the new file
-/// over this exe and start it. If the file cannot be replaced (a read-only folder) the
-/// downloads page opens instead. A failed download leaves Nock running untouched.
-pub fn update_portable(tag: &str) {
-    let tag = tag.to_string();
-    let pid = std::process::id();
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''");
-    std::thread::spawn(move || {
-        let ver = tag.trim_start_matches('v');
-        let cmd = format!(
-            "$ErrorActionPreference='Stop'; try {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $f = Join-Path $env:TEMP 'Nock-portable-update.exe'; \
-             Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/{REPO}/releases/download/{tag}/Nock-portable-{ver}.exe' -OutFile $f; \
-             if ((Get-Item $f).Length -lt 100000) {{ throw 'bad download' }} }} catch {{ exit 1 }}; \
-             Stop-Process -Id {pid} -Force; Start-Sleep -Seconds 2; \
-             try {{ Copy-Item -Force $f '{exe}' }} catch {{ Start-Process 'https://github.com/{REPO}/releases/latest' }}; \
-             Start-Process -FilePath '{exe}'"
-        );
-        let _ = powershell(&cmd);
-    });
-}
-
-/// Open the releases page (for copies that were not installed by the installer).
+/// Open upstream's latest release page. The add-ons build never downloads or runs an
+/// upstream installer: that would replace the add-ons (T9).
 pub fn open_releases() {
     open(&format!("https://github.com/{REPO}/releases/latest"), "");
 }
 
 #[cfg(test)]
 mod update_tests {
-    use super::{is_install_path, is_newer};
+    use super::{is_newer, upstream_newer_text, BUILD_NAME};
 
     #[test]
-    fn install_path_detection() {
-        let local = r"C:\Users\akhil\AppData\Local";
-        assert!(is_install_path(r"C:\Users\akhil\AppData\Local\Programs\Nock\nock.exe", local));
-        assert!(is_install_path(r"c:\users\AKHIL\appdata\local\programs\nock\NOCK.EXE", local));
-        assert!(is_install_path(r"\\?\C:\Users\akhil\AppData\Local\Programs\Nock\nock.exe", local));
-        assert!(!is_install_path(r"C:\Users\akhil\AppData\Local\Programs\NockOther\nock.exe", local));
-        assert!(!is_install_path(r"V:\Personal Projects\nock\target\release\nock.exe", local));
+    fn build_name_says_add_ons() {
+        assert_eq!(BUILD_NAME, format!("Nock {} + add-ons", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn upstream_message() {
+        let t = upstream_newer_text("v0.14.0");
+        assert!(t.starts_with("Nock 0.14.0 is out upstream. This is your add-ons build, so it won't replace itself. Ask the Engineer to merge it."));
+        assert!(t.contains(BUILD_NAME));
+    }
+
+    /// The add-ons build has no code that downloads or runs an upstream build (T9).
+    #[test]
+    fn no_upstream_install_path() {
+        let src = include_str!("sys.rs");
+        let banned = [concat!("NockSetup", "-"), concat!("Nock-portable", "-"), concat!("fn install", "_update"), concat!("fn update", "_portable")];
+        for b in banned {
+            assert!(!src.contains(b), "{b} is back in sys.rs");
+        }
     }
 
     #[test]

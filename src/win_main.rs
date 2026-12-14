@@ -215,23 +215,15 @@ fn on_update(hwnd: HWND, code: usize) {
     let show = |text: &str, flags: MESSAGEBOX_STYLE| unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Nock"), flags | MB_SETFOREGROUND) };
     match code {
         0 => {
-            show("Couldn't check for updates. Are you online?", MB_OK | MB_ICONINFORMATION);
+            show("Couldn't check for upstream updates. Are you online?", MB_OK | MB_ICONINFORMATION);
         }
         1 => {
-            show(&format!("Nock {cur} is the latest version."), MB_OK | MB_ICONINFORMATION);
+            show(&format!("Nock {cur} is the latest upstream version.\n\nYou have {}.", sys::BUILD_NAME), MB_OK | MB_ICONINFORMATION);
         }
-        _ if sys::installed_by_setup() => {
-            let q = format!("Nock {} is available (you have {cur}).\n\nUpdate now? Nock restarts by itself in a few seconds.", latest.trim_start_matches('v'));
-            if show(&q, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                sys::install_update(&latest);
-            }
-        }
+        // T9: the add-ons build never installs upstream over itself; it only says so
         _ => {
-            let q = format!("Nock {} is available (you have {cur}).\n\nYes: update now (Nock downloads it and restarts).\nNo: open the download page instead.", latest.trim_start_matches('v'));
-            match show(&q, MB_YESNOCANCEL | MB_ICONQUESTION) {
-                IDYES => sys::update_portable(&latest),
-                IDNO => sys::open_releases(),
-                _ => {}
+            if show(&sys::upstream_newer_text(&latest), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                sys::open_releases();
             }
         }
     }
@@ -370,7 +362,7 @@ fn add_tray(hwnd: HWND) {
             hIcon: app_icon(),
             ..Default::default()
         };
-        let tip: Vec<u16> = "Nock".encode_utf16().collect();
+        let tip: Vec<u16> = sys::BUILD_NAME.encode_utf16().collect();
         nid.szTip[..tip.len()].copy_from_slice(&tip);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
@@ -578,7 +570,7 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
         let _ = AppendMenuW(menu, MF_STRING, 3, w!("Reload pinned apps"));
         let _ = AppendMenuW(menu, MF_STRING, 4, w!("Open settings folder"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 15, w!("Check for updates"));
+        let _ = AppendMenuW(menu, MF_STRING, 15, w!("Check for upstream updates"));
         let _ = AppendMenuW(menu, MF_STRING, 9, w!("Quit"));
 
         let mut pt = POINT::default();
