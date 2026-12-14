@@ -2,6 +2,10 @@
 
 Last updated: 2026-11-30. Owner: PM.
 
+## 2026-12-14: upstream 0.13.2 replaced the add-ons
+
+Upstream's installer ran over the daily build and its `save_config` dropped the add-on keys from config.ini. Diagnosis and the fix (T9), plus automatic session-key capture (U9): `docs/briefs/T9-U9.md`.
+
 ## Where things stand
 
 - Fork: https://github.com/Haphazard666/Nock, main at the T6 merge. Spec v1.9, tasks T0 to T4c, T6 and T7 done.
