@@ -64,12 +64,12 @@ Branch `eng/U9b-quiet-ci` from `main` at `2748afb` (PR #7 and #8 merged).
 | [CI #11](https://github.com/Haphazard666/Nock/actions/runs/49295459725) | `d650f26` | ✅ 2m 21s | ✅ 4m 27s | **Green.** Artifacts: nock-windows 2.77 MB, nock-linux 3.44 MB, kept 3 days |
 | [CI #10](https://github.com/Haphazard666/Nock/actions/runs/49294275325) | `6c77a36` | ✅ 3m 30s | ❌ | First push. Windows already green. Linux compiled but `tab_config_defaults_round_trip_and_radio_sync` failed (raw org on Linux, see above) |
 
-The last green run on main before this was none: runs #1 to #9 all failed.
+Before this PR, CI runs #1 to #9 all failed.
 
 **Cost per CI run (from #11):**
 - Billed minutes, rounded up per job: Windows 3 × 2 + Linux 5 ≈ **11 minutes**, about 180 runs a month inside the 2,000-minute allowance.
 - Storage: **about 6.2 MB**, gone after 3 days.
-- Docs-only commits (like the one adding these links) don't run CI.
+- A docs-only PR, or a docs-only push to `main`, runs no CI. A docs commit on a PR that also changes code still runs CI, because GitHub checks the filter against the whole PR diff. The commit adding these links started run #12, and the next push cancelled it through the concurrency group.
 
 Both jobs show a GitHub notice that `actions/checkout@v4` and `upload-artifact@v4` target Node 20 and are forced onto Node 24. It's a warning only, not part of this task.
 
