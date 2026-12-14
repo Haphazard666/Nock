@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Nock key capture",
+  "version": "1.0",
+  "description": "Hands your claude.ai session key to Nock on this PC, so the usage tracker keeps working. Talks only to Nock.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAspKNHlZI5SIvkgsMup0Hlv01kcwWpckfZOd/BR6DO5nDr7c8MSzw86BtEb00D1ZjW8lfJaN70Wrng2CjplznXSoM61TBLZXukExF/4hDmEEPxuYlUJ0a/g0MRb791QsX+0L+DW1nhFjG4pFNKzfElcONbXkaw7gtri6AtxhHW2VTdZlTmXZO7+QFgLICg/jWtb+N37NK1dO0VO3bHfq69nZ5yFD2Yzm68SCJVZDP6izoLeVhtSyQTP/YXlX0p5TgMu4Dd1U468pIhK9Z14kphbaZG571qSPvkPnRWs8JxkHD4aJm737ow/yZ8yMFsCZMbCwdeWNPA/6VYBzIBPx1iQIDAQAB",
+  "minimum_chrome_version": "102",
+  "permissions": ["cookies", "nativeMessaging", "storage"],
+  "host_permissions": ["https://claude.ai/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Nock key capture" },
+  "icons": { "128": "icon.png" }
+}

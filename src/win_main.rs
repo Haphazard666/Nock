@@ -39,6 +39,12 @@ fn main() -> Result<()> {
     std::panic::set_hook(Box::new(|info| {
         let _ = std::fs::write(store::data_dir().join("crash.log"), format!("{info}\n"));
     }));
+    // U9: started by Chrome or Edge as the native messaging host: no window, no tray, no
+    // single-instance mutex. One message in, one reply out, then exit.
+    if let Some(origin) = keyhost::host_origin(std::env::args()) {
+        keyhost::run_host(&origin);
+        return Ok(());
+    }
     // Programs we launch inherit our working directory. Move it somewhere
     // harmless so Snipping Tool & co. never keep the project folder locked.
     let _ = std::env::set_current_dir(store::data_dir());
@@ -259,6 +265,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let Some(a) = app() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
+    // U9: the host finds "a NockWindow", which may be any of ours (bar, popup, ...)
+    if msg == keyhost::WM_KEY_CAPTURE {
+        a.on_key_capture();
+        return LRESULT(0);
+    }
     if a.is_bar(hwnd) {
         return a.bar_msg(hwnd, msg, wp, lp);
     }
@@ -389,6 +400,8 @@ const TRAY_USAGE_OPEN: usize = 205;
 const TRAY_USAGE_MODELS: usize = 206;
 const TRAY_USAGE_KEY: usize = 207;
 const TRAY_USAGE_FORGET: usize = 208;
+const TRAY_USAGE_CONNECT: usize = 209;
+const TRAY_USAGE_DISCONNECT: usize = 210;
 
 fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
     let ev = (lp.0 & 0xffff) as u32;
@@ -493,6 +506,14 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             let _ = AppendMenuW(sub, MF_STRING, TRAY_USAGE_KEY, w!("Use session key from clipboard"));
             let fk = if crate::usage::has_key() { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(sub, fk, TRAY_USAGE_FORGET, w!("Forget session key"));
+            // U9: greyed out when packaged (MSIX), where HKCU writes are private
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let pkg = sys::is_packaged();
+            let connected = !pkg && keyhost::is_connected();
+            let ce = if pkg { MF_STRING | MF_GRAYED } else if connected { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(sub, ce, TRAY_USAGE_CONNECT, w!("Connect browser extension"));
+            let de = if connected { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(sub, de, TRAY_USAGE_DISCONNECT, w!("Disconnect browser extension"));
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Claude usage"));
         }
         let fb = if a.cfg.idle_focus_bar { MF_CHECKED } else { MF_UNCHECKED };
@@ -625,6 +646,8 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             n if n == TRAY_USAGE_MODELS as i32 => a.toggle_usage_models(),
             n if n == TRAY_USAGE_KEY as i32 => a.paste_session_key(),
             n if n == TRAY_USAGE_FORGET as i32 => a.forget_session_key(),
+            n if n == TRAY_USAGE_CONNECT as i32 && !sys::is_packaged() => a.connect_extension(),
+            n if n == TRAY_USAGE_DISCONNECT as i32 && !sys::is_packaged() => a.disconnect_extension(),
             n if (TRAY_TAB_FIRST as i32..TRAY_TAB_FIRST as i32 + app::PAGES.len() as i32).contains(&n) => {
                 a.toggle_tab(app::PAGES[(n - TRAY_TAB_FIRST as i32) as usize]);
             }
@@ -675,6 +698,7 @@ mod tests {
             ("tuner network", crate::tuner::WM_TUNER_NET),
             ("usage", crate::usage::WM_USAGE),
             ("usage key", crate::usage::WM_USAGE_KEY),
+            ("key capture", keyhost::WM_KEY_CAPTURE),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {

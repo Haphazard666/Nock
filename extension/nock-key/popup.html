@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nock key capture</title>
+<style>
+  :root { color-scheme: light dark; --blue: #2563eb; --amber: #b45309; }
+  @media (prefers-color-scheme: dark) { :root { --blue: #60a5fa; --amber: #fbbf24; } }
+  body { font: 13px/1.4 system-ui, "Segoe UI", sans-serif; margin: 0; padding: 12px 14px; width: 280px; }
+  h1 { font-size: 13px; font-weight: 600; margin: 0 0 10px; }
+  #state { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 12px; }
+  #icon { flex: none; width: 18px; height: 18px; border-radius: 50%; color: #fff; font-weight: 700;
+          display: grid; place-items: center; font-size: 12px; }
+  .ok #icon { background: var(--blue); }
+  .warn #icon { background: var(--amber); border-radius: 3px; }
+  .ok #text { color: var(--blue); }
+  .warn #text { color: var(--amber); }
+  button { font: inherit; padding: 4px 12px; cursor: pointer; }
+  #when { opacity: .7; font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+  <h1>Nock key capture</h1>
+  <div id="state" class="warn" role="status"><span id="icon" aria-hidden="true">…</span><span id="text">No key sent yet</span></div>
+  <button id="send">Send now</button>
+  <div id="when"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

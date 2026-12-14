@@ -526,8 +526,36 @@ pub fn parse_session_key(text: &str) -> Option<String> {
         }
         None => t,
     };
-    let ok = raw.starts_with("sk-ant-") && raw.len() >= 40 && raw.len() <= 512 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ok.then(|| raw.to_string())
+    valid_key(raw).then(|| raw.to_string())
+}
+
+/// U7's rule for a session key: `sk-ant-`, 40 to 512 characters, only `[A-Za-z0-9_-]`.
+pub fn valid_key(raw: &str) -> bool {
+    raw.starts_with("sk-ant-") && raw.len() >= 40 && raw.len() <= 512 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// U9: is a key waiting in `session.new.bin` (left by the browser extension's host)?
+pub fn has_pending() -> bool {
+    pending_path().is_file()
+}
+
+/// U9, host mode: encrypt `key` into `session.new.bin` for the running Nock to check. The
+/// plain bytes are wiped here. False when it couldn't be encrypted or written.
+pub fn store_pending(key: String) -> bool {
+    let mut bytes = key.into_bytes();
+    let sealed = protect(&bytes);
+    bytes.iter_mut().for_each(|b| *b = 0);
+    sealed.is_some_and(|s| std::fs::write(pending_path(), s).is_ok())
+}
+
+/// U9: check the key the extension left in `session.new.bin`, as a pasted key is checked
+/// (`WM_USAGE_KEY`, then [`finish_key_check`]). False when there is none or a check runs.
+pub fn check_pending_key(hwnd: isize) -> bool {
+    if !has_pending() || KEY_BUSY.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    run_key_check(hwnd, pending_path());
+    true
 }
 
 /// An organization id as it may be used in a URL and config: a UUID, lowercased.
