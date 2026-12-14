@@ -2,6 +2,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: write
 jobs:
@@ -22,6 +25,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nock-exe-unsigned
+          retention-days: 3
           path: target/release/nock.exe
       - name: Sign nock.exe (SignPath)
         if: env.SIGNPATH_API_TOKEN != ''
@@ -52,6 +56,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nock-setup-unsigned
+          retention-days: 3
           path: installer/Output/NockSetup-*.exe
       - name: Sign installer (SignPath)
         if: env.SIGNPATH_API_TOKEN != ''

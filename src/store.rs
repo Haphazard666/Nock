@@ -380,8 +380,16 @@ fn apply_setting(cfg: &mut Config, k: &str, v: &str) {
         "usage_crit" => cfg.usage_crit = v.trim().parse::<u8>().unwrap_or(90).min(100),
         "tabs_hidden" => cfg.tabs_hidden = parse_tabs_hidden(v),
         "usage_bar_models" => cfg.usage_bar_models = on,
+        // Claude usage is Windows-only; elsewhere the two keys are kept as written.
+        #[cfg(windows)]
         "usage_org" => cfg.usage_org = crate::usage::clean_org(v).unwrap_or_default(),
+        #[cfg(windows)]
         "usage_plan" => cfg.usage_plan = crate::usage::clean_plan(v),
+        #[cfg(not(windows))]
+        "usage_org" | "usage_plan" => {
+            let s = v.trim().to_string();
+            if k == "usage_org" { cfg.usage_org = s } else { cfg.usage_plan = s }
+        }
         "calendar_url" => cfg.calendar_url = v.trim().to_string(),
         "eye_min" => cfg.eye_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
         "hotkeys" => cfg.hotkeys = v.trim().parse::<u8>().unwrap_or(1).min(2),

@@ -1479,12 +1479,12 @@ pub fn tab_title(s: Option<&UsageSnapshot>) -> String {
 
 // --------------------------------------------------------- debug fixture
 
-/// Debug builds only: a made-up state for screenshots and checks, by name:
+/// Debug builds and tests only: a made-up state for screenshots and checks, by name:
 /// `normal`, `close`, `crit`, `stale`, `notstarted`, `scoped` (a model limit is the highest),
 /// `nodata` (a failure before any data), `keysource` (fresh, read with the session key),
 /// `bothfail` (sign-in and session key both expired). Set `NOCK_USAGE_FIXTURE=<name>` to start
 /// Nock with it (no fetching then).
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 pub fn fixture(name: &str, now: i64) -> Option<Usage> {
     let lim = |kind: &str, group: &str, name: &str, percent: f32, left: Option<i64>| Limit {
         kind: kind.into(),
@@ -2119,8 +2119,10 @@ mod tests {
             if unsafe { EnumDynamicTimeZoneInformation(i, &mut z) } != 0 {
                 break;
             }
-            let name = String::from_utf16_lossy(&z.TimeZoneKeyName);
-            if name.trim_end_matches('\0') == key {
+            // the name ends at the first NUL; the rest of the buffer can hold leftovers
+            let n = &z.TimeZoneKeyName;
+            let name = String::from_utf16_lossy(&n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())]);
+            if name == key {
                 return z;
             }
         }
