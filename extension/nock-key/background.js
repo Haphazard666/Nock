@@ -2,7 +2,8 @@
 //
 // Rules: the key is never logged, never put in chrome.storage and never sent anywhere but
 // the native host "one.haphazard.nock". Only a SHA-256 of the last key sent is kept, in
-// chrome.storage.session, so the same key is not sent twice.
+// chrome.storage.local, so the same key is not sent twice, not even after a browser restart.
+// "Send now" still sends it.
 
 const HOST = "one.haphazard.nock";
 const URL = "https://claude.ai/";
@@ -37,11 +38,15 @@ function nativeSend(sessionKey) {
 async function sendKey(value, force) {
   if (!value) return setStatus("signed-out");
   const h = await sha256(value);
-  const { lastHash } = await chrome.storage.session.get("lastHash");
-  if (!force && h === lastHash) return (await chrome.storage.session.get("status")).status || "sent";
+  const { lastHash } = await chrome.storage.local.get("lastHash");
+  if (!force && h === lastHash) {
+    // after a browser restart the session status is empty: this key was sent before
+    const { status } = await chrome.storage.session.get("status");
+    return status || setStatus("sent");
+  }
   const status = await nativeSend(value);
   if (status === "sent" || status === "nock-not-running") {
-    await chrome.storage.session.set({ lastHash: h });
+    await chrome.storage.local.set({ lastHash: h });
   }
   return setStatus(status);
 }

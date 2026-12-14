@@ -346,6 +346,19 @@ fn has_key(text: &str, key: &str) -> bool {
     text.lines().any(|l| setting(l).is_some_and(|(k, _)| k == key))
 }
 
+/// An organization id as it may be used in a URL and config: a UUID, lowercased.
+pub fn clean_org(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_lowercase();
+    let ok = s.len() == 36
+        && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() });
+    ok.then_some(s)
+}
+
+/// A plan name as config may hold it: one short line.
+pub fn clean_plan(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string()
+}
+
 /// Set one setting from its `config.ini` line.
 fn apply_setting(cfg: &mut Config, k: &str, v: &str) {
     let on = matches!(v.trim(), "1" | "true" | "yes" | "on");
@@ -380,8 +393,8 @@ fn apply_setting(cfg: &mut Config, k: &str, v: &str) {
         "usage_crit" => cfg.usage_crit = v.trim().parse::<u8>().unwrap_or(90).min(100),
         "tabs_hidden" => cfg.tabs_hidden = parse_tabs_hidden(v),
         "usage_bar_models" => cfg.usage_bar_models = on,
-        "usage_org" => cfg.usage_org = crate::usage::clean_org(v).unwrap_or_default(),
-        "usage_plan" => cfg.usage_plan = crate::usage::clean_plan(v),
+        "usage_org" => cfg.usage_org = clean_org(v).unwrap_or_default(),
+        "usage_plan" => cfg.usage_plan = clean_plan(v),
         "calendar_url" => cfg.calendar_url = v.trim().to_string(),
         "eye_min" => cfg.eye_min = v.trim().parse::<u16>().unwrap_or(0).min(600),
         "hotkeys" => cfg.hotkeys = v.trim().parse::<u8>().unwrap_or(1).min(2),

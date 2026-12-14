@@ -371,14 +371,25 @@ mod tests {
         for f in ["background.js", "popup.js"] {
             let src = std::fs::read_to_string(format!("{dir}{f}")).unwrap();
             assert!(!src.contains("console."), "{f} logs");
-            assert!(!src.contains("storage.local") && !src.contains("storage.sync"), "{f} keeps something beyond the session");
+            assert!(!src.contains("storage.sync"), "{f} syncs something");
             assert!(!src.contains("fetch(") && !src.contains("XMLHttpRequest"), "{f} talks to the network");
         }
+        let popup = std::fs::read_to_string(format!("{dir}popup.js")).unwrap();
+        assert!(!popup.contains("storage.local"), "popup.js keeps something beyond the session");
         let bg = std::fs::read_to_string(format!("{dir}background.js")).unwrap();
-        // what is stored is the hash and the status, never the value
-        for line in bg.lines().filter(|l| l.contains("storage.session.set")) {
+        let code: Vec<&str> = bg.lines().map(str::trim).filter(|l| !l.starts_with("//")).collect();
+        // storage.local holds the hash of the last key sent and nothing else
+        let local: Vec<&&str> = code.iter().filter(|l| l.contains("storage.local")).collect();
+        assert!(!local.is_empty(), "the hash is kept across browser restarts");
+        for line in local {
+            assert!(line.contains(r#"storage.local.get("lastHash")"#) || line.contains("storage.local.set({ lastHash: h })"), "{line}");
+        }
+        // no storage call ever takes the key value
+        for line in code.iter().filter(|l| l.contains("storage.")) {
             assert!(!line.contains("value") && !line.contains("sessionKey"), "{line}");
         }
+        // "Send now" still forces a send
+        assert!(bg.contains("readAndSend(true)") && bg.contains("if (!force && h === lastHash)"));
         let m = std::fs::read_to_string(format!("{dir}manifest.json")).unwrap();
         assert!(m.contains(r#""host_permissions": ["https://claude.ai/*"]"#));
     }

@@ -2,7 +2,13 @@ name: CI
 on:
   push:
     branches: [main, master]
+    # docs-only commits skip the builds
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: windows-latest
@@ -33,6 +39,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: nock-windows
+          retention-days: 3
           path: |
             target/release/nock.exe
             installer/Output/NockSetup-*.exe
@@ -63,4 +70,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: nock-linux
+          retention-days: 3
           path: packaging/linux/out/*
