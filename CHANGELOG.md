@@ -8,6 +8,20 @@
 - New **Claude usage** tracker: your Claude plan usage on the top bar next to CPU / RAM (styles: text, mini bars, ring, or only when close), amber with ▲ at the warning level and one "!" chip at the critical level, a tooltip with every limit and its reset time, and a **Usage** tab with a meter per limit, a pace tick, the end-of-week forecast and this week's split by product. Data comes from your Claude account every 2 minutes while it is on. It needs Claude Code signed in on the PC: Nock reads Claude Code's token read-only and never refreshes it; when the token has expired it keeps the last numbers, marked out of date. Blue and amber only, no red or green; tested in light and dark themes. Tray: *Claude usage* (Open usage, style, Off). New `config.ini` keys `usage_style`, `usage_warn`, `usage_crit`.
 - New tray menu **Tabs**: choose which tab buttons are in the row (one checkbox per tab). Hiding a button doesn't stop its feature. When the row is full the rest are greyed out, and the last button can't be hidden. Saved as `tabs_hidden` in `config.ini` (kept in step with `radio`).
 
+## 0.13.2
+
+- Code-signed: `nock.exe`, the installer and the portable version are signed with a certificate from SignPath Foundation, so Windows no longer warns that the publisher is unknown. See the README's Code signing policy.
+- Ready for the Microsoft Store: when Nock runs from its Store package, *Start with Windows* uses the Store's start-up setting, updates come from the Store, and no extra Start menu shortcut is made. The installer and portable versions work as before.
+- New privacy policy page: https://nock.akhileshvarute.me/privacy
+
+## 0.13.1
+
+- Fixed a crash when copying some non-English text (for example accented letters right after a drive letter).
+- Joining a new Wi-Fi network that fails no longer risks removing other saved networks.
+- Safer clipboard reading, and the meeting join button now only accepts real Zoom, Meet, Teams and Webex addresses.
+- The idle notch goes back to the clock 5 seconds after media is paused, instead of showing the paused track forever (#63).
+- New `hotkeys` setting in `config.ini`: `2` uses Ctrl+Shift+Alt so AltGr+N, T and H keep typing characters like ñ, `0` turns the shortcuts off; `1` (default) keeps Ctrl+Alt (#59).
+
 ## 0.13.0
 
 - Linux preview (X11 / XWayland): the pill, the nine tabs (Media through MPRIS, Controls, Today, Stats, Clipboard, Shelf, Apps, Games, Power) and the top bar with Wi-Fi, Bluetooth, sound, brightness, battery and calendar dropdowns. Packaged as a `.deb` and a user-level tarball; CI builds, tests and smoke-tests both. Not yet on Linux: game sounds, smart pill alerts, reminders, tray menu, buddy and scenes.

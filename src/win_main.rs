@@ -158,25 +158,19 @@ fn main() -> Result<()> {
         }
 
         let _ = AddClipboardFormatListener(hwnd);
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            1,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            'N' as u32,
-        );
-        // Ctrl+Alt+T: quick-add a to-do from anywhere
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            3,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            'T' as u32,
-        );
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            2,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            'H' as u32,
-        );
+        // AltGr arrives as Ctrl+Alt, so layouts that type with AltGr+N/T/H can
+        // pick Ctrl+Shift+Alt (hotkeys=2) or turn the shortcuts off (hotkeys=0)
+        let mods = match app().map_or(1, |a| a.cfg.hotkeys) {
+            0 => None,
+            2 => Some(MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT),
+            _ => Some(MOD_CONTROL | MOD_ALT | MOD_NOREPEAT),
+        };
+        if let Some(mods) = mods {
+            // 1: pin, 3: quick-add a to-do from anywhere, 2: hide
+            for (id, key) in [(1, 'N'), (3, 'T'), (2, 'H')] {
+                let _ = RegisterHotKey(Some(hwnd), id, mods, key as u32);
+            }
+        }
         let _ = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -627,6 +621,10 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
                 sys::sync_start_menu(a.cfg.start_menu);
             }
             4 => sys::open(&store::data_dir().to_string_lossy(), ""),
+            15 if sys::is_packaged() => {
+                // Store policy: a Store app is updated only by the Store
+                MessageBoxW(Some(hwnd), w!("Nock updates itself through the Microsoft Store."), w!("Nock"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+            }
             15 => sys::check_update(hwnd.0 as isize),
             20..=29 => a.set_buddy((cmd.0 - 20) as u8),
             90..=94 => a.set_idle_glance((cmd.0 - 90) as u8),
