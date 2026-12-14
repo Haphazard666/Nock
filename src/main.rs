@@ -36,6 +36,9 @@ mod ui;
 mod json;
 #[cfg(windows)]
 mod usage;
+// U9: the browser extension's native messaging host (the claude.ai session key).
+#[cfg(windows)]
+mod keyhost;
 #[cfg(not(windows))]
 #[path = "sys_linux.rs"]
 mod sys;

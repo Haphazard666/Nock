@@ -754,6 +754,10 @@ pub struct App {
     /// answer is out, so [`Self::on_usage_key`] treats it as a quiet recovery.
     org_recheck_done: bool,
     org_rechecking: bool,
+    /// U9: the check out now is of a key the browser extension captured.
+    key_from_ext: bool,
+    /// U9: a key the extension left while Nock wasn't running was looked for (once per run).
+    captured_looked: bool,
     /// [`Self::tab_px`]'s cache: (scale it was measured at, widths).
     tab_px_cache: std::cell::Cell<(f32, crate::ui::TabPx)>,
     pub seek_frac: Option<f32>,
@@ -967,6 +971,8 @@ impl App {
             key_clip_seq: None,
             org_recheck_done: false,
             org_rechecking: false,
+            key_from_ext: false,
+            captured_looked: false,
             tab_px_cache: std::cell::Cell::new((0.0, [0.0; 11])),
             cpu_prev: (0, 0),
             seek_frac: None,
@@ -1979,6 +1985,11 @@ impl App {
                 return;
             }
         }
+        // U9: a key the extension left while Nock wasn't running, checked once at start
+        if !self.captured_looked {
+            self.captured_looked = true;
+            self.on_key_capture();
+        }
         if self.cfg.usage_style != 0 {
             self.set_timer(T_USAGE, crate::usage::POLL_MS);
             self.usage_refresh();
@@ -2100,6 +2111,10 @@ impl App {
     /// T9: `usage_org` is empty but a key is stored (a build without the add-ons dropped the
     /// key from config.ini): check the stored key once to pick the organization again.
     fn recover_usage_org(&mut self) {
+        // a captured key is being checked: that picks the organization anyway
+        if self.key_from_ext {
+            return;
+        }
         if self.org_recheck_done || !crate::usage::needs_org_recovery(&self.cfg.usage_org, crate::usage::has_key()) {
             return;
         }
@@ -2136,6 +2151,31 @@ impl App {
             }
             return;
         }
+        if std::mem::take(&mut self.key_from_ext) {
+            // U9: from the browser extension: no clipboard involved
+            match v {
+                KeyCheck::Accepted(org) => {
+                    self.cfg.usage_org = org;
+                    store::save_config(&self.cfg);
+                    crate::usage::trace("session key saved");
+                    self.key_note("Session key saved", "From claude.ai in your browser, by the Nock extension.");
+                    self.usage.key_error = None;
+                    self.usage.backoff_until = 0;
+                    if self.cfg.usage_style != 0 {
+                        self.usage_refresh();
+                    }
+                }
+                KeyCheck::Refused => {
+                    crate::usage::trace("session key: not accepted");
+                    self.key_note("Key not accepted", "claude.ai refused the key from your browser. Nothing was saved.");
+                }
+                KeyCheck::Failed(why) => {
+                    crate::usage::trace(&format!("session key: not checked ({why})"));
+                    self.key_note("Key not accepted", "Could not reach claude.ai to check the key from your browser. Nothing was saved.");
+                }
+            }
+            return;
+        }
         let seq = self.key_clip_seq.take();
         match v {
             KeyCheck::Accepted(org) => {
@@ -2162,6 +2202,33 @@ impl App {
                 self.key_note("Key not accepted", "Could not reach claude.ai to check it. Nothing was saved.");
             }
         }
+    }
+
+    /// U9: the extension's host left a key in `session.new.bin` (`WM_KEY_CAPTURE`, or found
+    /// at start): check it like a pasted one. If a check is already out, that one finishes
+    /// first and the extension's next send (or *Send now*) is checked then.
+    pub fn on_key_capture(&mut self) {
+        if !crate::usage::has_pending() || self.key_from_ext {
+            return;
+        }
+        if crate::usage::check_pending_key(self.hwnd.0 as isize) {
+            self.key_from_ext = true;
+            crate::usage::trace("session key: checking");
+        }
+    }
+
+    /// Tray: register Nock as the extension's native messaging host (Chrome and Edge).
+    pub fn connect_extension(&mut self) {
+        match crate::keyhost::connect() {
+            Ok(()) => self.key_note("Browser extension connected", "Load extension\\nock-key in Chrome or Edge (Developer mode \u{203A} Load unpacked), then open claude.ai."),
+            Err(e) => self.key_note("Could not connect the extension", &e),
+        }
+    }
+
+    /// Tray: undo [`Self::connect_extension`].
+    pub fn disconnect_extension(&mut self) {
+        crate::keyhost::disconnect();
+        self.key_note("Browser extension disconnected", "Nock no longer takes the key from your browser.");
     }
 
     /// Tray: delete the stored session key.
