@@ -1361,25 +1361,28 @@ impl App {
     }
 
     pub fn scene_render(&mut self) {
+        draw_window(self, "stage", Self::draw_stage, |a| a.stage.as_mut().is_some_and(|s| s.gfx.recreate()));
+    }
+
+    fn draw_stage(&mut self) -> Result<(), Lost> {
         let light = self.bar.as_ref().map(|b| b.light).unwrap_or(false);
         let th = theme(light);
         let scale = self.scale;
         let mon = self.mon;
-        let Some(s) = self.stage.as_mut() else { return };
+        let Some(s) = self.stage.as_mut() else { return Ok(()) };
         if !s.active {
-            return;
+            return Ok(());
         }
         let sc = script(s.id);
         let t = s.start.elapsed().as_secs_f32();
         let tick = (t * 30.0) as u32;
         let (pw, ph) = ((s.w * scale).round() as i32, (SH * scale).round() as i32);
         let g = &s.gfx;
-        if g.begin(pw, ph).is_err() {
-            return;
-        }
+        g.begin_frame(pw, ph)?;
         draw_frame(g, &sc, s.w, t, tick, &th, light);
-        let _ = g.end();
+        g.end_frame()?;
         let _ = g.present(s.hwnd, (mon.left as f32 + s.left * scale).round() as i32, mon.top, pw, ph);
+        Ok(())
     }
 
     /// The buddy comes back after a scene.

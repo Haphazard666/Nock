@@ -444,12 +444,16 @@ impl App {
     // ------------------------------------------------------------ drawing --
 
     pub fn render_pop(&mut self) {
+        draw_window(self, "popup", Self::draw_pop, |a| a.pop.as_mut().is_some_and(|p| p.gfx.recreate()));
+    }
+
+    fn draw_pop(&mut self) -> Result<(), Lost> {
         let scale = self.scale;
         let light = self.bar.as_ref().map(|b| b.light).unwrap_or(false);
         let th = theme(light);
         let kind = match self.pop_kind() {
             Some(k) => k,
-            None => return,
+            None => return Ok(()),
         };
         let tip_mode = self.pop_is_tip() && matches!(kind, BarAct::Wifi | BarAct::Bluetooth | BarAct::Usage);
         let usage_snap = self.usage.snap.clone();
@@ -472,7 +476,7 @@ impl App {
         let clock24 = self.cfg.clock_24h;
         let cal_off = self.cal_off;
         let mon = self.mon;
-        let Some(p) = self.pop.as_mut() else { return };
+        let Some(p) = self.pop.as_mut() else { return Ok(()) };
         let g = &p.gfx;
         let w = match (tip_mode, kind) {
             (true, BarAct::Usage) => USAGE_TIP_W,
@@ -1024,22 +1028,21 @@ impl App {
         p.h = h;
 
         let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
-        if g.begin(pw, ph).is_err() {
-            return;
-        }
+        g.begin_frame(pw, ph)?;
         g.fill_rrect(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 12.0, surf);
         g.stroke_rrect(Rect::new(0.5, 0.5, w - 1.0, h - 1.0), 12.0, th.line, 1.0);
         let hot = p.hot;
         for op in &ops {
             op(g, &mut hits, hot);
         }
-        let _ = g.end();
+        g.end_frame()?;
         p.hits = hits;
 
         let half = pw / 2;
         let x = (p.anchor_px - half).clamp(mon.left + 8, (mon.right - pw - 8).max(mon.left + 8));
         let yy = mon.top + ((BAR_H + GAP) * scale).round() as i32;
         let _ = g.present(p.hwnd, x, yy, pw, ph);
+        Ok(())
     }
 
     // -------------------------------------------------------------- input --

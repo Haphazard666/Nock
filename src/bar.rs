@@ -219,8 +219,12 @@ impl App {
     }
 
     pub fn render_bar(&mut self) {
+        draw_window(self, "bar", Self::draw_bar, |a| a.bar.as_mut().is_some_and(|b| b.gfx.recreate()));
+    }
+
+    fn draw_bar(&mut self) -> Result<(), Lost> {
         if !self.bar_visible() {
-            return;
+            return Ok(());
         }
         let scale = self.scale;
         let mon_w = self.mon.right - self.mon.left;
@@ -238,13 +242,11 @@ impl App {
         let wifi_busy = sys::WIFI.lock().map(|w| w.busy.is_some()).unwrap_or(false);
         let bt_busy = self.bt_busy.is_some();
         let pulse = 0.62 + 0.38 * (self.link_phase as f32 * 0.42).sin();
-        let Some(bar) = self.bar.as_mut() else { return };
+        let Some(bar) = self.bar.as_mut() else { return Ok(()) };
         let g = &bar.gfx;
         let f = &g.fonts;
         let is_hot = |a: BarAct| bar.hot == Some(a) || active == Some(a);
-        if g.begin(pw, ph).is_err() {
-            return;
-        }
+        g.begin_frame(pw, ph)?;
         let mut hits: Vec<(Rect, BarAct)> = Vec::new();
         let th = theme(bar.light);
         g.fill_rrect(Rect::new(0.0, 0.0, w, BAR_H), 0.0, th.bg);
@@ -409,9 +411,10 @@ impl App {
         }
         bar.left_x = x;
 
-        let _ = g.end();
+        g.end_frame()?;
         bar.hits = hits;
         let _ = g.present(bar.hwnd, self.mon.left, self.mon.top, pw, ph);
+        Ok(())
     }
 
     // ------------------------------------------------------------- input --

@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
@@ -52,6 +53,67 @@ pub struct Fonts {
     pub icon22: IDWriteTextFormat,
 }
 
+// --------------------------------------------------------------- lost targets
+
+/// A frame was not drawn because the render target is gone (the GPU or the display it
+/// belonged to changed). Holds the error code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lost(pub HRESULT);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    Drawn,
+    /// lost, recreated, and the second try drew
+    Recreated(Lost),
+    /// lost, and recreating or the second try failed: leave it until the next redraw
+    GaveUp(Lost),
+}
+
+/// Draw; if the target is lost, recreate it and draw once more. Never a third time.
+fn draw_or_recreate<T>(
+    ctx: &mut T,
+    draw: impl Fn(&mut T) -> std::result::Result<(), Lost>,
+    recreate: impl FnOnce(&mut T) -> bool,
+) -> Outcome {
+    let Err(lost) = draw(ctx) else { return Outcome::Drawn };
+    if recreate(ctx) && draw(ctx).is_ok() {
+        Outcome::Recreated(lost)
+    } else {
+        Outcome::GaveUp(lost)
+    }
+}
+
+/// Draw one window with [`draw_or_recreate`] and leave a line in `visibility.log` when
+/// its target had to be recreated.
+pub fn draw_window<T>(
+    ctx: &mut T,
+    window: &str,
+    draw: impl Fn(&mut T) -> std::result::Result<(), Lost>,
+    recreate: impl FnOnce(&mut T) -> bool,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// the last recovery failed and was logged: an animation must not fill the log
+    static FAILING: AtomicBool = AtomicBool::new(false);
+    match draw_or_recreate(ctx, draw, recreate) {
+        Outcome::Drawn => {}
+        Outcome::Recreated(Lost(code)) => {
+            FAILING.store(false, Ordering::Relaxed);
+            crate::sys::log_visibility(&format!("render target recreated: {window} ({:#010x})", code.0));
+        }
+        Outcome::GaveUp(Lost(code)) => {
+            if !FAILING.swap(true, Ordering::Relaxed) {
+                crate::sys::log_visibility(&format!("render target lost, not recreated: {window} ({:#010x})", code.0));
+            }
+        }
+    }
+}
+
+/// `EndDraw` errors that mean the target is gone. Others are drawing mistakes, which a
+/// new target would not cure.
+fn is_lost(code: HRESULT) -> bool {
+    matches!(code, D2DERR_RECREATE_TARGET | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
+}
+
 // ----------------------------------------------------------------------- Gfx
 
 pub struct Gfx {
@@ -67,9 +129,9 @@ pub struct Gfx {
     dw: IDWriteFactory,
     /// whole-window opacity used by `present` (255 = solid); lets a window fade
     alpha: std::cell::Cell<u8>,
-    /// backing bitmap size; only the test snapshot helper reads it
-    #[allow(dead_code)]
+    /// backing bitmap size and scale, to make the same one again (`recreate`)
     dims: (i32, i32),
+    scale: f32,
 }
 
 impl Gfx {
@@ -122,8 +184,23 @@ impl Gfx {
                 dw,
                 alpha: std::cell::Cell::new(255),
                 dims: (max_w, max_h),
+                scale,
             })
         }
+    }
+
+    /// Replace everything with a fresh copy of the same size, scale and opacity. Bitmaps
+    /// made by the old one can't be drawn on the new one: the caller reloads them.
+    pub fn recreate(&mut self) -> bool {
+        self.resize(self.dims.0, self.dims.1, self.scale)
+    }
+
+    /// `recreate` at another size and scale.
+    pub fn resize(&mut self, max_w: i32, max_h: i32, scale: f32) -> bool {
+        let Ok(g) = Gfx::new(max_w, max_h, scale) else { return false };
+        g.alpha.set(self.alpha.get());
+        *self = g;
+        true
     }
 
     /// Test helper: the whole backing bitmap as top-down BGRA (premultiplied), plus its size.
@@ -168,6 +245,20 @@ impl Gfx {
 
     pub fn end(&self) -> Result<()> {
         unsafe { self.rt.EndDraw(None, None) }
+    }
+
+    /// `begin` for `draw_window`. Binding can only fail because of the target, so every
+    /// failure counts as lost: after the device is gone this is the call that fails.
+    pub fn begin_frame(&self, pw: i32, ph: i32) -> std::result::Result<(), Lost> {
+        self.begin(pw, ph).map_err(|e| Lost(e.code()))
+    }
+
+    /// `end` for `draw_window`: an error only when the target is lost.
+    pub fn end_frame(&self) -> std::result::Result<(), Lost> {
+        match self.end() {
+            Err(e) if is_lost(e.code()) => Err(Lost(e.code())),
+            _ => Ok(()),
+        }
     }
 
     pub fn present(&self, hwnd: HWND, x: i32, y: i32, pw: i32, ph: i32) -> Result<()> {
@@ -598,5 +689,69 @@ fn font_exists(dw: &IDWriteFactory, family: PCWSTR) -> bool {
             return false;
         }
         exists.as_bool()
+    }
+}
+
+#[cfg(test)]
+mod lost_target_tests {
+    use super::*;
+
+    const LOST: Lost = Lost(D2DERR_RECREATE_TARGET);
+
+    /// Runs the decision with a target that fails `bad` times; returns (outcome, draws, recreates).
+    fn run(bad: u32, can_recreate: bool) -> (Outcome, u32, u32) {
+        let mut c = (0u32, 0u32);
+        let out = draw_or_recreate(
+            &mut c,
+            |c| {
+                c.0 += 1;
+                if c.0 <= bad { Err(LOST) } else { Ok(()) }
+            },
+            |c| {
+                c.1 += 1;
+                can_recreate
+            },
+        );
+        (out, c.0, c.1)
+    }
+
+    #[test]
+    fn a_good_target_is_never_recreated() {
+        assert_eq!(run(0, true), (Outcome::Drawn, 1, 0));
+    }
+
+    #[test]
+    fn a_lost_target_is_recreated_and_drawn_again_once() {
+        assert_eq!(run(1, true), (Outcome::Recreated(LOST), 2, 1));
+    }
+
+    #[test]
+    fn a_target_that_stays_lost_is_given_up_after_one_try() {
+        assert_eq!(run(u32::MAX, true), (Outcome::GaveUp(LOST), 2, 1));
+        assert_eq!(run(u32::MAX, false), (Outcome::GaveUp(LOST), 1, 1), "nothing to draw on: no second try");
+    }
+
+    #[test]
+    fn only_a_lost_target_counts_as_lost() {
+        assert!(is_lost(D2DERR_RECREATE_TARGET));
+        assert!(is_lost(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_lost(DXGI_ERROR_DEVICE_RESET));
+        assert!(!is_lost(D2DERR_WRONG_RESOURCE_DOMAIN), "a drawing mistake");
+    }
+
+    #[test]
+    fn recreate_keeps_size_scale_and_opacity_and_draws() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut g = Gfx::new(40, 20, 1.25).expect("gfx");
+        g.alpha.set(90); // faded by smart hide
+        assert!(g.recreate());
+        assert_eq!((g.dims, g.scale, g.alpha.get()), ((40, 20), 1.25, 90));
+        g.begin_frame(40, 20).unwrap();
+        g.fill_rrect(Rect::new(0.0, 0.0, 32.0, 16.0), 0.0, Color::white(1.0));
+        g.end_frame().unwrap();
+        let (w, h, px) = g.snapshot();
+        assert_eq!(px[((h / 2 * w + w / 2) * 4) as usize], 255, "the new target draws");
     }
 }

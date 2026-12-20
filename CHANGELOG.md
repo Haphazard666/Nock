@@ -7,6 +7,7 @@
 - New `config.ini` key `radio` (1 shows the tab, the default; 0 hides it).
 - New **Claude usage** tracker: your Claude plan usage on the top bar next to CPU / RAM (styles: text, mini bars, ring, or only when close), amber with ▲ at the warning level and one "!" chip at the critical level, a tooltip with every limit and its reset time, and a **Usage** tab with a meter per limit, a pace tick, the end-of-week forecast and this week's split by product. Data comes from your Claude account every 2 minutes while it is on. It needs Claude Code signed in on the PC: Nock reads Claude Code's token read-only and never refreshes it; when the token has expired it keeps the last numbers, marked out of date. Blue and amber only, no red or green; tested in light and dark themes. Tray: *Claude usage* (Open usage, style, Off). New `config.ini` keys `usage_style`, `usage_warn`, `usage_crit`.
 - New tray menu **Tabs**: choose which tab buttons are in the row (one checkbox per tab). Hiding a button doesn't stop its feature. When the row is full the rest are greyed out, and the last button can't be hidden. Saved as `tabs_hidden` in `config.ini` (kept in step with `radio`).
+- Fixed the notch freezing (clock stuck, panel not opening) after a monitor was unplugged, plugged in or moved to another GPU. Every Nock window now recreates its graphics when Windows drops them, and the buddy comes back by itself after a display change.
 
 ## 0.13.2
 

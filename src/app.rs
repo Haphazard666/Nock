@@ -1118,18 +1118,38 @@ impl App {
         }
     }
 
-    /// Rebuild all GPU-side resources (new DPI).
+    /// Rebuild all GPU-side resources (display change, new DPI).
     pub fn rebuild_gfx(&mut self, scale: f32) {
         let max_w = ((EXP_W + MARGIN) * scale).ceil() as i32 + 2;
         let max_h = ((EXP_H + MARGIN) * scale).ceil() as i32 + 2;
-        if let Ok(g) = Gfx::new(max_w, max_h, scale) {
-            self.gfx = g;
+        if self.gfx.resize(max_w, max_h, scale) {
             self.scale = scale;
-            self.load_art();
-            self.load_app_icons();
-            self.load_shelf_icons();
+            self.reload_bitmaps();
         }
         self.update_reserve();
+    }
+
+    /// The notch's render target was lost: make it again, with everything drawn on it.
+    fn recreate_gfx(&mut self) -> bool {
+        let ok = self.gfx.recreate();
+        if ok {
+            self.reload_bitmaps();
+        }
+        ok
+    }
+
+    /// Bitmaps belong to the render target that made them, so a new one needs new bitmaps.
+    fn reload_bitmaps(&mut self) {
+        if let Some(s) = self.skip.as_mut() {
+            s.art = None;
+        }
+        self.load_art();
+        self.load_app_icons();
+        self.load_shelf_icons();
+        self.picker_icons.clear();
+        if self.picking {
+            self.ensure_picker_icons();
+        }
     }
 
     /// A track worth showing on the idle pill: playing, or paused only a moment ago
@@ -1461,8 +1481,12 @@ impl App {
     // -------------------------------------------------------------- render --
 
     pub fn render(&mut self) {
+        draw_window(self, "notch", Self::draw_notch, Self::recreate_gfx);
+    }
+
+    fn draw_notch(&mut self) -> std::result::Result<(), Lost> {
         if self.hidden {
-            return;
+            return Ok(());
         }
         let w = self.sw.x.clamp(60.0, EXP_W + MARGIN);
         let h = self.sh.x.clamp(20.0, EXP_H + MARGIN);
@@ -1473,9 +1497,7 @@ impl App {
         let padb = if squash { (3.0 * self.scale).round() as i32 } else { 0 };
         let pw = (w * self.scale).round() as i32 + 2 * pad;
         let ph = (h * self.scale).round() as i32 + padb;
-        if self.gfx.begin(pw, ph).is_err() {
-            return;
-        }
+        self.gfx.begin_frame(pw, ph)?;
         let mut hits = std::mem::take(&mut self.hits);
         hits.clear();
         if squash {
@@ -1488,11 +1510,12 @@ impl App {
             crate::ui::draw(self, w, h, &mut hits);
         }
         self.hits = hits;
-        let _ = self.gfx.end();
+        self.gfx.end_frame()?;
         let mon_w = self.mon.right - self.mon.left;
         let x = self.mon.left + (mon_w - pw) / 2;
         let y = self.mon.top;
         let _ = self.gfx.present(self.hwnd, x, y, pw, ph);
+        Ok(())
     }
 
     // ----------------------------------------------------------- animation --
@@ -4202,9 +4225,8 @@ impl App {
 
     pub fn on_display_change(&mut self, new_scale: f32) {
         self.update_monitor();
-        if (new_scale - self.scale).abs() > 0.01 {
-            self.rebuild_gfx(new_scale);
-        }
+        // always, not only for a new scale: the GPU behind the old target may be gone
+        self.rebuild_gfx(new_scale);
         self.rebuild_bar();
         self.rebuild_pop();
         self.rebuild_buddy();
@@ -4212,6 +4234,8 @@ impl App {
         self.update_reserve();
         self.render();
         self.render_bar();
+        // `rebuild_buddy` hid it; it needs the bar drawn first, to know where there is room
+        self.sync_buddy();
     }
 
     // ------------------------------------------------------------ controls --
