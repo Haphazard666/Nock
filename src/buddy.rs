@@ -504,6 +504,10 @@ impl App {
     }
 
     pub fn buddy_render(&mut self) {
+        draw_window(self, "buddy", Self::draw_buddy, |a| a.buddy.as_mut().is_some_and(|b| b.gfx.recreate()));
+    }
+
+    fn draw_buddy(&mut self) -> Result<(), Lost> {
         let light = self.bar.as_ref().map(|b| b.light).unwrap_or(false);
         let th = theme(light);
         let scale = self.scale;
@@ -513,9 +517,9 @@ impl App {
             let _ = GetCursorPos(&mut p);
             p
         };
-        let Some(b) = self.buddy.as_mut() else { return };
+        let Some(b) = self.buddy.as_mut() else { return Ok(()) };
         if !b.shown {
-            return;
+            return Ok(());
         }
         let (pw, ph) = ((BW * scale).round() as i32, (BAR_H * scale).round() as i32);
         let cx_px = mon.left as f32 + b.x * scale;
@@ -526,9 +530,7 @@ impl App {
         );
         let pose = pose_for(b.mode, b.tick, b.dir, look);
         let g = &b.gfx;
-        if g.begin(pw, ph).is_err() {
-            return;
-        }
+        g.begin_frame(pw, ph)?;
         if let Some(who) = b.kind.pixel_who() {
             let act = match b.mode {
                 Mode::Sleep => cast::Act::Crouch,
@@ -563,8 +565,9 @@ impl App {
             let c = if text == "\u{2665}" { Color(1.0, 0.4, 0.5, 1.0) } else { th.t1 };
             g.text(text, r, &g.fonts.tiny, c, Align::Center);
         }
-        let _ = g.end();
+        g.end_frame()?;
         let _ = g.present(b.hwnd, (cx_px - SPR_X * scale).round() as i32, mon.top, pw, ph);
+        Ok(())
     }
 }
 
