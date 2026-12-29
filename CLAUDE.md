@@ -13,9 +13,11 @@ Yuval carries prompts from PM to Engineer and reports back.
 
 | Path | Writer |
 |---|---|
-| `CLAUDE.md`, `docs/radio-spec.md`, `docs/radio-tasks.md`, `docs/radio-status.md`, `docs/briefs/*` | PM only |
+| `CLAUDE.md`, `docs/SECURITY.md`, `docs/radio-spec.md`, `docs/radio-tasks.md`, `docs/radio-status.md`, `docs/briefs/*` | PM only |
 | `docs/results/*` | Engineer |
 | Everything else (`src/`, `Cargo.toml`, tests, installer) | Engineer |
+
+Read `docs/SECURITY.md` before changing anything that touches personal data, keys, the network or files from outside. It says what to protect, from whom, and what is not worth guarding.
 
 ## Rules for the Engineer
 
